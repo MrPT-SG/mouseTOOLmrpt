@@ -1,214 +1,74 @@
 # 新鼠标型号适配指南
 
-> 先确认鼠标型号和接口，再验证读取结果。只有确认协议后才考虑写入。
-> 先读 [README.md](README.md) 了解项目结构。
+想确认自己的鼠标能用哪些功能，请先看 [实测型号和支持范围](README.md#支持型号)。本文面向准备补充型号或修改设备读取代码的开发者。
 
----
+> [!WARNING]
+> **先识别设备，再验证只读查询，最后才考虑写入。** 不要遍历未知命令。项目早期曾因扫描指令损坏雷蛇鼠标的板载灵敏度曲线。即使只想查询电量，也要先确认命令含义。
 
-## 0. 三条红线
+## 先判断需要改哪里
 
-1. **先识别、再只读、最后写入**。没有确认读数前，不写任何东西。
-2. **禁止盲扫写入命令**。本项目曾因遍历 `class 0x00–0x0F × cmd 0x80–0xFF` 把一只雷蛇板载曲线写坏。不要重做这类扫描。
-3. **每次写入必须：备份原值 → 写入 → 回读比对 → 失败回滚**。没有回读的写入一律视为未完成。
+| 设备表现 | 建议做法 |
+| --- | --- |
+| 电量和参数正确，只需改名称、头像或限制可调项目 | 编辑程序目录下的 [models.ini](models.ini)，无需重新编译 |
+| 同品牌设备无读数，或接收器相同但鼠标型号不同 | 先比对接口、型号指纹和实际协议，再决定是否复用读取逻辑 |
+| 新厂商或新协议 | 在 [mouseTOOLmrpt.cs](mouseTOOLmrpt.cs) 中接入设备枚举和读取逻辑。只加型号表条目无法让程序读懂新协议 |
 
-另外：保持 **C# 5 语法，使用 .NET Framework 自带的库**；不要复制 AGPL 项目的代码。
+部分未适配设备会在面板中显示「我的鼠标」和 VID/PID。若没有出现，可在 Windows 设备管理器中查看硬件 ID。
 
----
+## 配置已支持的型号
 
-## 1. 先判断能不能“零代码”接入
-
-| 情况 | 做法 |
-|---|---|
-| 同厂商、同协议（Razer `1532`、ATK `373B`、达摩鲨 `1915`） | 只改 `models.ini`：名称、头像、`write=` 能力，通常直接可用 |
-| 同厂商但协议版本不同 | 先只读验证，再按第 3 节加分支 |
-| 新 VID | 需要加代码：枚举白名单 + 读取函数 |
-
-`models.ini` 示例：
+一般使用四位十六进制的 `[vid:pid]`。ATK 接收器可能共用 VID/PID，程序用 `[atk:xxxxxx]` 区分型号。下面以将已有的 A9 Air+ 条目改成只读为例。
 
 ```ini
-[1b1c:1b5e]
-name=海盗船 Katar Pro
-color=#F0B429
-write=none          ; 先只读；确认写入流程后再改成 rate 等
+[atk:01361e]
+name=ATK A9 Air+
+write=none
 ```
 
-- 键：`vid:pid`（四位小写十六进制）
-- ATK 接收器共用 VID/PID 时用型号指纹键 `[atk:xxxxxx]`
-- `write=` 不写时：已知 ATK 型号按内置能力，Razer 默认允许回报率，其它只读
-- 改完存盘即生效，不用重新编译
+- 编辑已有条目即可。注释请单独写一行，以 `#` 或 `;` 开头。解析器会把行尾注释当作值的一部分。
+- `avatar` 对应 [avatar.ini](avatar.ini) 中的头像键，`color` 可填十六进制颜色。修改后点「刷新」核对。
+- **要禁止该型号写入鼠标设置，请明确写 `write=none`。** 省略或留空会沿用默认权限。例如，雷蛇默认可调回报率，达摩鲨默认可调运动同步、电竞模式和休眠。已登记的 ATK 和部分 Scyrox 型号也可能允许写入。
+- 只开放已验证的项目，用英文逗号分隔，如 `write=rate,sleep`。实际可调项还受 `Reader.CanWrite…` 系列方法和当前设备状态限制。该配置只控制鼠标设置，Windows 指针速度由程序单独处理。
 
----
+## 核对连接方式和接口
 
-## 2. 第 0 步：收集信息（不改代码）
+分别记录有线、2.4 GHz 接收器或蓝牙连接下的型号、固件版本、VID/PID、Usage Page、Usage 和输入、输出、Feature 报告长度。可用 UsbTreeView 查看 USB 接口，再用官方驱动核对读数。相同商品名可能对应不同硬件。
 
-需要拿到：
+| 品牌 | VID | 现有读取逻辑的识别依据 |
+| --- | --- | --- |
+| Razer 雷蛇 | `1532` | `ReadRazer` 筛选 Feature 报告长度至少 90 字节的接口 |
+| ATK / VXE | `373B` | `IsAtkCommand` 检查 Usage Page 为 `FF02` 或 `FF04`、Usage 为 `2`，输入和输出均为 17 字节 |
+| Scyrox | `395A`、`2FE3` | `IsScyroxInterface` 匹配 `FF00` 接口。部分 V12 接口刚接入时需等待描述符就绪 |
+| 达摩鲨 | `1915` | `ReadDarmo` 要求 Usage Page 为 `FF0A`，输出或 Feature 报告至少 64 字节 |
 
-- 型号、连接方式（有线 / 2.4G / 蓝牙）、是否经过接收器
-- VID / PID
-- 命令接口的 `UsagePage / Usage`
-- Feature Report / Output Report 长度
-- 官方驱动（Synapse、ATK Hub、厂商网页驱动）能读/能写哪些项
+这些条件用于筛选候选接口。添加新型号前，还要确认协议、命令含义和返回数据格式。可对照厂商文档或在自己的设备上记录官方驱动的一次读取操作。只验证已确认的读取命令。
 
-推荐工具：
+## 接入只读查询
 
-- **UsbTreeView**：看 VID/PID、接口、UsagePage、报告长度
-- **Wireshark + USBPcap**：抓官方驱动的一次“读电量 / 读 DPI”，作为协议依据
-- 项目自带的 `Hid.Enumerate(true)`（枚举全部 HID，不做读写）可以作为程序内的信息源
+设备枚举、读取和主面板都在 [mouseTOOLmrpt.cs](mouseTOOLmrpt.cs)。新增代码沿用 C# 5 和 .NET Framework 自带的库，遵守第三方许可证，不要复制 AGPL 项目的代码。
 
-把枚举结果整理成一张表再动手，例如：
+1. **限定设备范围。** `Hid.Enumerate(previous, pauseRazer)` 通过 `Hid.IsTargetPath` 筛选厂商。新 VID 需要在这里登记。在读取函数里再核对目标接口和报告长度，不匹配就跳过。
+2. **接入刷新计划。** 参考 `Reader.ReadDarmo(devs, plan)`。用 `Hid.PhysicalId(d.Path)` 识别同一设备的多个接口，通过 `plan.For(id)` 判断本次需要的读数。`ReadMode.None` 跳过设备，`Battery` 只查电量，详情查询再补充其他参数。
+3. **先核对电量。** 校验应答长度、命令回显和协议要求的校验字段。只在读数有效时设置 `DeviceInfo.Ok`，填入设备标识、电量、充电状态和连接方式。超时或无效应答不能记为 0%。
+4. **接入调度。** 在 `Reader.ReadAll` 中按现有品牌的方式注册 `ReadGroup`，保留刷新时间限制和异常处理。确认同一只鼠标只显示一行。
+5. **逐项补充详情。** 用官方驱动核对 DPI、回报率、固件和休眠等读数。记录字段偏移、单位、换算规则和验证过的固件版本。未确认的值留空。
 
-> 插上新鼠标后，面板会出现一行「我的鼠标」，信息行显示 VID:PID；先用它确认设备已被系统枚举。
+## 开放可写设置
 
-```
-Path        \\?\hid#vid_1b1c&pid_1b5e&mi_01&col02#...
-VID/PID     1b1c:1b5e
-UsagePage   0xFF00   Usage 0x0001
-In/Out/Feat 64 / 64 / 0
-Product     Corsair Katar Pro Wireless
-```
+**鼠标 DPI 始终只读。** 其他设置仅在原值可读取、编码已确认、能核对写入结果时开放。可参考 `Reader.SetSleep` 和对应品牌的实现。
 
----
+1. 写入前重新核对设备、型号和允许的档位，保存原值或完整配置块。当前值已符合目标时跳过写入。
+2. 只修改目标字段，检查应答，再从设备回读。回读一致才报告成功。
+3. 回读失败或结果不符时报告失败。确认仍是原设备且协议支持恢复时，尝试还原并再次核对。无法确认时明确提示用户检查，不能假定已恢复。
+4. 同步检查型号表、`CanWriteRate`、`CanWriteSensorMode`、`CanWriteSleep` 等权限判断和面板入口。用模拟设备测试拒绝写入、超时、断连和回读不符。
 
-## 3. 第 1 步：只读电量（必须）
+ATK 运动同步还要求匹配 17 字节的 COMpx 接口、受支持的型号指纹、有效的开关读数，以及 `write` 中的 `motion`。具体判断见 `SupportsAtkMotion` 和 `CanWriteAtkMotion`。Scyrox 的运动同步、赛场模式和 20K+ 使用 `sensor` 权限。
 
-代码位置（`mouseTOOLmrpt.cs`）：
+## 验证和提交
 
-1. **加入枚举白名单**
-   - `Hid` 顶部常量区新增 `public const ushort XXX_VID = 0x1B1C;`
-   - `Hid.IsTargetPath`加入新 VID；否则枚举阶段会直接跳过，一条命令都不会发
-2. **新增读取函数**（仿照 `Reader.ReadDarmo`，约 1338 行）
+- [ ] 在源码根目录运行 `.\build.ps1 -Test`。可参考 [ATK 运动同步测试](tests/AtkMotionTests.cs)、[Scyrox 测试](tests/ScyroxTests.cs) 和 [刷新测试](tests/RefreshTests.cs)。
+- [ ] 连接目标设备，在 PowerShell 运行 `.\build\mouseTOOLmrpt.exe --cli`，将读数与官方驱动对照。此步骤会访问真实设备。
+- [ ] 检查插拔、休眠唤醒、换 USB 口和多鼠标共用时的面板、托盘与任务栏。确认其他品牌仍可正常读取，CPU 占用和 GDI 对象数量没有持续增长。
+- [ ] 如新增写入，先退出厂商驱动，验证修改、回读和恢复原值，再用厂商驱动核对。分别说明模拟测试和实机测试覆盖的项目。
 
-```csharp
-// 新厂商：只读电量。长度不符时一条命令都不发（门禁）
-static List<DeviceInfo> ReadXxx(List<Hid.Dev> devs)
-{
-    var result = new List<DeviceInfo>();
-    var seen = new HashSet<string>();
-    foreach (var d in devs)
-    {
-        if (TimeUp) break;
-        if (d.Vid != Hid.XXX_VID) continue;
-        if (d.UsagePage != 0xFF00) continue;            // 换成实际命令接口
-        if (d.OutLen < 64 && d.FeatLen < 64) continue;  // 门禁
-
-        var info = new DeviceInfo { Kind = "Xxx" };
-        using (var c = new Hid.Chan(d.Path))
-        {
-            if (!c.Ok) continue;
-            byte[] r;
-            try { r = c.Feature(BuildBatteryFrame(), 800); } catch { continue; }
-            if (r == null || r.Length < 8 || r[1] != 0x8E) continue;  // 回显/校验通过才算数
-
-            info.Ok = true;
-            info.Level = Math.Max(0, Math.Min(100, r[7]));
-            info.Charge = r[6];
-            info.Path = d.Path;
-            info.Id = Hid.PhysicalId(d.Path);
-            info.HwId = d.Vid.ToString("x4") + ":" + d.Pid.ToString("x4");
-            info.Name = string.IsNullOrEmpty(d.Product) ? "Xxx 鼠标" : d.Product;
-            info.Link = "无线";
-        }
-        if (info.Ok && seen.Add(info.Id)) result.Add(info);
-    }
-    return result;
-}
-```
-
-3. **接入 `Reader.ReadAll`**
-
-```csharp
-sw.Restart(); try { list.AddRange(ReadXxx(all)); } catch { } MsXxx = sw.ElapsedMilliseconds;
-```
-
-4. **`models.ini` 登记名称/颜色**
-
-验收（只读）：
-
-- 用 `mouseTOOLmrpt.exe --cli` 读取一次，并和官方驱动核对电量
-- 插拔接收器、鼠标休眠/唤醒后能恢复
-- 不影响其它 HID（音频、键盘、触控板）
-- 面板与任务栏小条显示正常；CPU/GDI 无明显增长
-
----
-
-## 4. 第 2 步：扩展只读信息（可选）
-
-DPI、回报率、固件、休眠等，只在**抓包确认读命令**后添加：
-
-- 用 USBPcap 抓官方软件点一次“读取”，记录完整报文与应答
-- 只回放**读**命令；写命令一律不碰
-- 在 `DeviceInfo` 里填 `Dpi / DpiY / Rate / Slot / Firmware / SensorMode / SleepSec`
-- 字节偏移和缩放写进注释，注明来源（抓包/官方软件版本）
-
-> 没有抓包依据时，宁可只显示电量，也不要猜。
-
----
-
-## 5. 第 3 步：写入（可选，风险最高）
-
-前提：读命令 100% 确认、官方软件确实能改、知道原值编码。
-
-模板参考 `Reader.SetSleep`：备份 → 写入 → `Thread.Sleep` → 回读 → 不一致回写原值。
-
-> DPI 不提供写入：本工具只读 DPI，界面上不暴露任何改 DPI 的入口。
-
-```csharp
-public static bool WriteXxxSetting(DeviceInfo info, int value, out string msg)
-{
-    msg = null;
-    if (info == null || info.Kind != "Xxx") { msg = "不支持写入"; return false; }
-
-    // 1) 读原始值/原始块并保存
-    // 2) 组帧、计算校验
-    // 3) 写入，检查应答
-    // 4) 等待设备生效（100–200ms）
-    // 5) 回读，等于目标值才算成功
-    // 6) 不等则用原始值回写，并返回失败
-    return true;
-}
-```
-
-同时在 `models.ini` 用 `write=` 声明能力；未声明默认只读。UI 侧的门禁在 `Reader.CanWriteRate` / `CanWriteSensorMode` / `CanWriteSleep`。
-
-写入验收：
-
-- 以**原值**写一次 → 回读一致（不改变设备状态）
-- 改成新值 → 回读一致 → 再改回原值
-- 写入过程中拔掉设备：应报失败，原值不丢
-- 重启、插拔、休眠唤醒后设置仍正确
-- 官方驱动同时运行时，确认不会被回写覆盖
-
----
-
-## 6. 第 4 步：接入界面（按需要）
-
-| 功能 | 需要做什么 |
-|---|---|
-| 面板显示 | `DeviceInfo` 填好即可；名称/头像走 `models.ini` / `avatar.ini` |
-| 回报率/传感器/休眠可点 | 实现写入函数，并让 `CanWriteRate` 等返回 true |
-| DPI 只读显示 | 填好 `DeviceInfo.Dpi / DpiY` 即可；写入入口已全部移除 |
-
----
-
-## 7. 第 5 步：回归清单
-
-- [ ] 编译通过，`--cli` 读数与官方驱动一致
-- [ ] 插拔、休眠、唤醒、换 USB 口正常
-- [ ] 面板、托盘、任务栏小条显示正常
-- [ ] 已有品牌（Razer / ATK / 达摩鲨 / Scyrox）行为未变
-- [ ] 写入：原值写回、改值、回滚、拔线演练全部通过
-- [ ] 连续运行 10 分钟，CPU 接近 0%，GDI 不持续增长
-
----
-
-## 8. 把适配结果交回项目
-
-请附：
-
-1. 鼠标型号、连接方式、VID/PID、接口信息
-2. `mouseTOOLmrpt.exe --cli` 输出
-3. 代码 diff（或改好的 `mouseTOOLmrpt.cs`）
-4. 协议依据（抓包截图/报文）与验证结果
-5. 已知限制（哪些能写、哪些只读）
-
-有了这些，维护者可以把型号直接并入 `models.ini` 和正式版本。
+[提交反馈](https://github.com/MrPT-SG/mouseTOOLmrpt/issues/new) 时请附型号、连接方式、VID/PID、接口信息、脱敏后的读数和已知限制。提交代码时再说明协议依据、改动范围和验证结果。请隐藏设备序列号、个人路径和无关设备数据。
