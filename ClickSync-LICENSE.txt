@@ -1,0 +1,8 @@
+ClickSyncMouseTester
+====================
+
+本工具为第三方开源软件，遵循 MIT 许可证。
+版权归原作者所有，源码与许可证见：
+https://github.com/Nuitfanee/ClickSyncMouseTester
+
+本评测包仅原样附带该工具，未做修改。
