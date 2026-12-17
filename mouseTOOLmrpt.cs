@@ -391,7 +391,8 @@ namespace mouseTOOLmrpt
         public DeviceInfo Copy() { return (DeviceInfo)MemberwiseClone(); }
         public int Dpi;                 // 当前 X 轴 DPI（0=未知）
         public int DpiY;                // 当前 Y 轴 DPI（0=未知；与 Dpi 不同表示非等比挡位）
-        public int Slot;                // 当前挡位号（1-5，0=未知）
+        public int DpiIndependent = -1; // Scyrox 当前挡位 X/Y 独立开关（-1=未读到）
+        public int Slot;                // 当前挡位号（从 1 起，0=未确认）
         public int Level;
         public int BatteryStep = 1;     // 电量显示步进（1 或 5%）
         public int Charge;
@@ -654,7 +655,7 @@ namespace mouseTOOLmrpt
     // 拉伸匹配的只读识别：按当前 X/Y 判断是 4:3 / 16:10（不改写设备）
     static class DpiModes
     {
-        public const double CsFactor = 1.33333;
+        public const double CsFactor = 1.3333;
         public const double WideFactor = 10.0 / 9.0;   // 16:10 拉伸到 16:9 的横向补偿
 
         public static int CsY(int x) { return (int)Math.Floor(x * CsFactor); }
@@ -1230,7 +1231,7 @@ namespace mouseTOOLmrpt
     //   name   = 显示名称
     //   avatar = avatar.ini 里的键（razer / x1 / a9 …）
     //   color  = 纯色圆点 #RRGGBB
-    //   write  = 允许的写入项，逗号分隔（rate / sensor / sleep / motion / esports / none）
+    //   write  = 允许的写入项，逗号分隔（rate / sensor / sleep / motion / esports / dpi / none）
     static class Models
     {
         public class Entry { public string Name, Avatar, Color, Write; }
@@ -1552,7 +1553,7 @@ namespace mouseTOOLmrpt
             }
             if (plan.Other == ReadMode.Manual || plan.Resume)
             {
-                atkCid.Clear(); atkCidAt.Clear(); atkMeta.Clear(); scyroxMeta.Clear();
+                atkCid.Clear(); atkCidAt.Clear(); atkMeta.Clear(); scyroxMeta.Clear(); singleByteDpi.Clear();
             }
             MsEnum = sw.ElapsedMilliseconds;
             deadline = DateTime.Now.AddMilliseconds(budgetMs); // 首次 USB 枚举不占用设备通信的时间预算。
@@ -1593,6 +1594,61 @@ namespace mouseTOOLmrpt
             if (!string.IsNullOrEmpty(d.WriteCaps))
                 return HasWriteCap(d.WriteCaps, "rate");
             return d.Kind == "Razer" || Models.Known(d.Kind, d.HwId);
+        }
+
+        // 雷蛇 04/86 挡位表、Scyrox 0x23/0x25、ATK PAW3955 六字节挡位均具备已核对的当前挡位写入路径。
+        public static bool CanWriteDpiMode(DeviceInfo d)
+        {
+            if (d == null || !d.Ok || d.Dpi < 50 || d.DpiY < 50 || d.Slot < 1) return false;
+            if (d.Kind == "Razer")
+                return d.Slot <= 5 && d.FeatLen >= 90 && (string.IsNullOrEmpty(d.WriteCaps) || HasWriteCap(d.WriteCaps, "dpi"));
+            if (d.Kind == "Scyrox")
+                return d.Slot <= 6 && (d.DpiIndependent == 0 || d.DpiIndependent == 1) &&
+                    !string.IsNullOrEmpty(d.WriteCaps) && HasWriteCap(d.WriteCaps, "dpi");
+            return d.Kind == "ATK" && d.Slot <= 8 && d.AtkMotionInterface && SupportsAtkMotion(d.HwId) &&
+                !string.IsNullOrEmpty(d.WriteCaps) && HasWriteCap(d.WriteCaps, "dpi");
+        }
+
+        // 设置当前 DPI 挡位的 X/Y 模式。仅更新当前挡位的 Y，完整保留其余挡位和配置。
+        public static bool SetDpiMode(DeviceInfo info, int mode)
+        {
+            if (!CanWriteDpiMode(info) || mode < 0 || mode > 1 || string.IsNullOrEmpty(info.Path)) return false;
+            if (info.Kind == "Scyrox") return SetScyroxDpiMode(info, mode);
+            if (info.Kind == "ATK") return SetAtkDpiMode(info, mode);
+            using (var c = new Hid.Chan(info.Path, info.FeatLen))
+            {
+                if (!c.Ok) return false;
+                byte[] response = null;
+                try { response = ReadRazerStages(c); } catch { }
+                byte[] original, updated;
+                int targetY;
+                if (!TryPrepareRazerDpiStage(response, info.Slot, info.Dpi, info.DpiY, mode,
+                    out original, out updated, out targetY)) return false;
+                if (targetY == info.DpiY) return true;
+
+                // 即使写入 ACK 丢失，也先回读确认设备实际状态。
+                WriteRazerDpiStages(c, updated);
+                byte[] actual = null;
+                for (int i = 0; i < 5; i++)
+                {
+                    Thread.Sleep(100);
+                    try { actual = ReadRazerStages(c); } catch { actual = null; }
+                    if (RazerDpiStagesEqual(actual, updated)) return true;
+                    if (RazerDpiStagesEqual(actual, original)) return false;
+                }
+
+                // 校验不符时恢复完整原表。恢复是否成功仍以再次读回为准。
+                WriteRazerDpiStages(c, original);
+                bool restored = false;
+                for (int i = 0; i < 5; i++)
+                {
+                    Thread.Sleep(100);
+                    try { actual = ReadRazerStages(c); } catch { actual = null; }
+                    if (RazerDpiStagesEqual(actual, original)) { restored = true; break; }
+                }
+                if (!restored) System.Diagnostics.Debug.WriteLine("Razer DPI mode rollback was not verified for " + info.Name);
+                return false;
+            }
         }
 
         static bool HasWriteCap(string caps, string capability)
@@ -2012,6 +2068,57 @@ namespace mouseTOOLmrpt
             return r;
         }
 
+        // mode：0=正常 XY 联动，1=4:3 拉伸（Y=floor(X×1.3333)）。仅修改当前挡位的 Y 字段。
+        internal static bool TryPrepareRazerDpiStage(byte[] response, int slot, int expectedX, int expectedY,
+            int mode, out byte[] original, out byte[] updated, out int targetY)
+        {
+            original = updated = null;
+            targetY = 0;
+            if (response == null || response.Length < 9 + RazerStageLen || response[1] != 0x02 ||
+                slot < 1 || slot > 5 || mode < 0 || mode > 1 || expectedX < 50 || expectedX > 65535 ||
+                expectedY < 50 || expectedY > 65535)
+                return false;
+
+            int count = response[11];
+            if (count < 1 || count > 5 || slot > count || response[10] != slot) return false;
+            var before = new byte[RazerStageLen];
+            Array.Copy(response, 9, before, 0, before.Length);
+            int offset = 3 + (slot - 1) * 7;
+            if (before[offset] != slot) return false;
+            int x = (before[offset + 1] << 8) | before[offset + 2];
+            int y = (before[offset + 3] << 8) | before[offset + 4];
+            if (x != expectedX || y != expectedY) return false;
+
+            int newY = mode == 1 ? DpiModes.CsY(x) : x;
+            if (newY < 50 || newY > 65535) return false;
+            var after = (byte[])before.Clone();
+            after[offset + 3] = (byte)(newY >> 8);
+            after[offset + 4] = (byte)newY;
+            original = before;
+            updated = after;
+            targetY = newY;
+            return true;
+        }
+
+        static bool RazerDpiStagesEqual(byte[] response, byte[] expected)
+        {
+            if (response == null || response.Length < 9 + RazerStageLen || response[1] != 0x02 || expected == null ||
+                expected.Length != RazerStageLen) return false;
+            for (int i = 0; i < expected.Length; i++)
+                if (response[9 + i] != expected[i]) return false;
+            return true;
+        }
+
+        static bool WriteRazerDpiStages(Hid.Chan c, byte[] data)
+        {
+            if (data == null || data.Length != RazerStageLen) return false;
+            byte[] r = null;
+            try { r = RazerRetry(c, 0x04, 0x06, data, 2); } catch { }
+            if (r != null && r.Length > 1 && r[1] == 0x02) return true;
+            try { r = RazerCommand(c, 0x04, 0x06, data, 0x01); } catch { r = null; }
+            return r != null && r.Length > 1 && r[1] == 0x02;
+        }
+
         // 每个物理接口记录上次尝试，插入其他 USB 设备不应触发对已知雷蛇的查询。
         static readonly Dictionary<string, string> razerPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, long> lastRazerTry = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -2160,15 +2267,212 @@ namespace mouseTOOLmrpt
             if (m.Motion >= 0) info.MotionSync = m.Motion;
         }
 
-        // 0x0B：挡位数量 [5]、当前挡位 [4]、各挡 DPI u16(6+i*2)
+        // Scyrox 的 0x0B 返回 X DPI 与当前挡位，0x23 返回完整 X/Y 表，0x25 返回每档独立开关。
         static void ReadScyroxDpi(Hid.Chan c, DeviceInfo info)
         {
             var dpi = c.Scyrox(ScyroxFrame(0x0B), 0x0B, 800);
-            if (dpi == null || dpi[5] < 1 || dpi[5] > 6 || dpi[4] >= dpi[5]) return;
+            if (!ValidScyroxReply(dpi, 0x0B) || dpi[5] < 1 || dpi[5] > 6 || dpi[4] >= dpi[5]) return;
             int idx = dpi[4];
             int x = dpi[6 + idx * 2] | (dpi[7 + idx * 2] << 8);
-            if (x >= 100 && x <= 50000) { info.Dpi = x; info.DpiY = x; }
+            if (x < 100 || x > 50000) return;
+            info.Dpi = x; info.DpiY = x; info.DpiIndependent = -1;
             info.Slot = idx + 1;
+            ScyroxDpiState state = ReadScyroxDpiState(c, dpi);
+            if (state != null && state.X[idx] == x)
+            {
+                info.DpiIndependent = state.Independent[idx];
+                info.DpiY = state.Independent[idx] == 1 ? state.Y[idx] : x;
+            }
+        }
+
+        internal sealed class ScyroxDpiState
+        {
+            public int Slots, ActiveCount, Slot; // Slots 是配置容量（5/6）；Slot 使用设备协议的 0 起始索引
+            public int[] X, Y;
+            public byte[] Independent;
+        }
+
+        static bool ValidScyroxReply(byte[] reply, byte cmd)
+        {
+            if (reply == null || reply.Length != 64 || reply[0] != 8 || reply[1] != cmd || reply[62] != 0) return false;
+            int sum = 0;
+            for (int i = 0; i < 63; i++) sum = (sum + reply[i]) & 255;
+            return reply[63] == (byte)sum;
+        }
+
+        // 设备只在 0x01 配置流里主动返回 0x23（X/Y 表）和 0x25（独立开关表）；直接查询 0x23/0x25 会返回状态 1 的空包。
+        static bool ReadScyroxDpiTables(Hid.Chan c, out byte[] xy, out byte[] independent)
+        {
+            xy = independent = null;
+            var pkts = c.ScyroxStream(ScyroxFrame(0x01), 300, 40);
+            foreach (var p in pkts)
+            {
+                if (p[1] == 0x23 && ValidScyroxReply(p, 0x23) && xy == null) xy = p;
+                else if (p[1] == 0x25 && ValidScyroxReply(p, 0x25) && independent == null) independent = p;
+            }
+            return xy != null && independent != null;
+        }
+
+        internal static bool TryDecodeScyroxDpiState(byte[] dpi, byte[] xy, byte[] independent, out ScyroxDpiState state)
+        {
+            state = null;
+            if (!ValidScyroxReply(dpi, 0x0B) || !ValidScyroxReply(xy, 0x23) ||
+                !ValidScyroxReply(independent, 0x25)) return false;
+            int activeCount = dpi[5], slot = dpi[4];
+            if (activeCount < 1 || activeCount > 6 || slot >= activeCount) return false;
+            // 0x0B 的 [5] 是当前启用挡位数；配置容量固定为 5，只有出现第 6 档时才扩到 6。
+            int slots = (activeCount == 6 || xy[3] == 6) ? 6 : 5;
+            int xyCount = xy[3];
+            // 仅可补齐未启用的挡位。当前挡位的 X/Y 必须来自设备本次实际应答。
+            if (xyCount < activeCount || xyCount > slots) return false;
+            var result = new ScyroxDpiState { Slots = slots, ActiveCount = activeCount, Slot = slot,
+                X = new int[slots], Y = new int[slots], Independent = new byte[slots] };
+            for (int i = 0; i < slots; i++)
+            {
+                int dpiValue = dpi[6 + i * 2] | (dpi[7 + i * 2] << 8);
+                if (dpiValue < 100 || dpiValue > 50000) return false;
+                int x, y;
+                if (i < xyCount)
+                {
+                    x = xy[5 + i * 4] | (xy[6 + i * 4] << 8);
+                    y = xy[7 + i * 4] | (xy[8 + i * 4] << 8);
+                }
+                else
+                {
+                    // 未启用的挡位不在 0x23 流里回传，按官方驱动做法用 DPI 表补齐，写回时保持其余档位不变。
+                    x = y = dpiValue;
+                }
+                byte split = independent[4 + i];
+                if (i >= xyCount && split != 0) return false; // 不用推测的 Y 覆盖已保存的独立挡位
+                if (x < 100 || x > 50000 || y < 100 || y > 50000 || split > 1) return false;
+                result.X[i] = x; result.Y[i] = y; result.Independent[i] = split;
+            }
+            state = result;
+            return true;
+        }
+
+        static ScyroxDpiState ReadScyroxDpiState(Hid.Chan c)
+        {
+            var dpi = c.Scyrox(ScyroxFrame(0x0B), 0x0B, 800);
+            return ReadScyroxDpiState(c, dpi);
+        }
+
+        static ScyroxDpiState ReadScyroxDpiState(Hid.Chan c, byte[] dpi)
+        {
+            if (!ValidScyroxReply(dpi, 0x0B) || dpi[5] < 1 || dpi[5] > 6 || dpi[4] >= dpi[5]) return null;
+            byte[] xy, independent;
+            if (!ReadScyroxDpiTables(c, out xy, out independent)) return null;
+            ScyroxDpiState state;
+            return TryDecodeScyroxDpiState(dpi, xy, independent, out state) ? state : null;
+        }
+
+        internal static bool TryPrepareScyroxDpiMode(ScyroxDpiState original, int expectedSlot, int expectedX,
+            int expectedY, int expectedIndependent, int mode, out ScyroxDpiState updated)
+        {
+            updated = null;
+            if (original == null || original.Slots < 1 || original.Slots > 6 || original.ActiveCount < 1 ||
+                original.ActiveCount > original.Slots || original.Slot != expectedSlot ||
+                expectedSlot < 0 || expectedSlot >= original.ActiveCount || expectedX < 100 || expectedX > 50000 ||
+                expectedY < 100 || expectedY > 50000 || expectedIndependent < 0 || expectedIndependent > 1 || mode < 0 || mode > 1)
+                return false;
+            int currentY = original.Independent[expectedSlot] == 1 ? original.Y[expectedSlot] : original.X[expectedSlot];
+            if (original.X[expectedSlot] != expectedX || currentY != expectedY || original.Independent[expectedSlot] != expectedIndependent) return false;
+            int targetY = mode == 1 ? DpiModes.CsY(expectedX) : expectedX;
+            if (targetY < 100 || targetY > 50000) return false;
+            updated = new ScyroxDpiState { Slots = original.Slots, ActiveCount = original.ActiveCount, Slot = original.Slot, X = (int[])original.X.Clone(),
+                Y = (int[])original.Y.Clone(), Independent = (byte[])original.Independent.Clone() };
+            updated.Y[expectedSlot] = targetY;
+            updated.Independent[expectedSlot] = (byte)mode;
+            return true;
+        }
+
+        internal static byte[] ScyroxDpiXYFrame(ScyroxDpiState state)
+        {
+            var data = new byte[1 + state.Slots * 4];
+            data[0] = (byte)state.Slot;
+            for (int i = 0; i < state.Slots; i++)
+            {
+                int at = 1 + i * 4;
+                data[at] = (byte)state.X[i]; data[at + 1] = (byte)(state.X[i] >> 8);
+                data[at + 2] = (byte)state.Y[i]; data[at + 3] = (byte)(state.Y[i] >> 8);
+            }
+            return ScyroxFrame(0x23, state.Slots, data);
+        }
+
+        internal static byte[] ScyroxDpiIndependentFrame(ScyroxDpiState state)
+        {
+            var data = new byte[state.Slots];
+            for (int i = 0; i < state.Slots; i++) data[i] = state.Independent[i];
+            return ScyroxFrame(0x25, state.Slots, data);
+        }
+
+        static bool ScyroxDpiXYEqual(ScyroxDpiState a, ScyroxDpiState b)
+        {
+            if (a == null || b == null || a.Slots != b.Slots || a.ActiveCount != b.ActiveCount || a.Slot != b.Slot) return false;
+            for (int i = 0; i < a.Slots; i++) if (a.X[i] != b.X[i] || a.Y[i] != b.Y[i]) return false;
+            return true;
+        }
+
+        internal static bool ScyroxDpiStateEqual(ScyroxDpiState a, ScyroxDpiState b)
+        {
+            if (!ScyroxDpiXYEqual(a, b)) return false;
+            for (int i = 0; i < a.Slots; i++) if (a.Independent[i] != b.Independent[i]) return false;
+            return true;
+        }
+
+        static void SendScyroxDpiFrame(Hid.Chan c, byte[] frame, byte cmd)
+        {
+            try { c.Scyrox(frame, cmd, 1500); } catch { }
+        }
+
+        static bool RestoreScyroxDpiState(Hid.Chan c, ScyroxDpiState original)
+        {
+            SendScyroxDpiFrame(c, ScyroxDpiXYFrame(original), 0x23);
+            SendScyroxDpiFrame(c, ScyroxDpiIndependentFrame(original), 0x25);
+            for (int i = 0; i < 5; i++)
+            {
+                Thread.Sleep(100);
+                if (ScyroxDpiStateEqual(ReadScyroxDpiState(c), original)) return true;
+            }
+            return false;
+        }
+
+        static bool SetScyroxDpiMode(DeviceInfo info, int mode)
+        {
+            using (var c = new Hid.Chan(info.Path))
+            {
+                if (!c.Ok) return false;
+                var original = ReadScyroxDpiState(c);
+                ScyroxDpiState updated;
+                if (!TryPrepareScyroxDpiMode(original, info.Slot - 1, info.Dpi, info.DpiY, info.DpiIndependent, mode, out updated))
+                    return false;
+                if (ScyroxDpiStateEqual(original, updated)) return true;
+
+                if (!ScyroxDpiXYEqual(original, updated))
+                {
+                    SendScyroxDpiFrame(c, ScyroxDpiXYFrame(updated), 0x23);
+                    bool valuesConfirmed = false;
+                    for (int i = 0; i < 5; i++)
+                    {
+                        Thread.Sleep(100);
+                        if (ScyroxDpiXYEqual(ReadScyroxDpiState(c), updated)) { valuesConfirmed = true; break; }
+                    }
+                    if (!valuesConfirmed)
+                    {
+                        if (!RestoreScyroxDpiState(c, original)) System.Diagnostics.Debug.WriteLine("Scyrox DPI values rollback was not verified for " + info.Name);
+                        return false;
+                    }
+                }
+
+                SendScyroxDpiFrame(c, ScyroxDpiIndependentFrame(updated), 0x25);
+                for (int i = 0; i < 5; i++)
+                {
+                    Thread.Sleep(100);
+                    if (ScyroxDpiStateEqual(ReadScyroxDpiState(c), updated)) return true;
+                }
+                if (!RestoreScyroxDpiState(c, original)) System.Diagnostics.Debug.WriteLine("Scyrox DPI mode rollback was not verified for " + info.Name);
+                return false;
+            }
         }
 
         static int ReadScyroxRateIndex(Hid.Chan c)
@@ -2551,20 +2855,154 @@ namespace mouseTOOLmrpt
             return true;
         }
 
+        // PAW3955 挡位 6 字节：[X 基值低][X 基值高][Y 基值低][Y 基值高][倍率位][校验]
+        // X = (基值 + 1) × (flags bit0 ? 2 : 1)，Y = (基值 + 1) × (flags bit4 ? 2 : 1)
+        // 校验 = (0x55 - 前五字节之和) & 0xFF
+        internal static bool TryDecodeAtkDpiStage(byte[] raw, out int x, out int y)
+        {
+            x = y = 0;
+            if (raw == null || raw.Length != 6) return false;
+            int sum = 0;
+            for (int i = 0; i < 5; i++) sum += raw[i];
+            if (raw[5] != (byte)((0x55 - (sum & 0xFF)) & 0xFF)) return false;
+            int xBase = raw[0] | (raw[1] << 8);
+            int yBase = raw[2] | (raw[3] << 8);
+            x = (xBase + 1) * ((raw[4] & 0x01) != 0 ? 2 : 1);
+            y = (yBase + 1) * ((raw[4] & 0x10) != 0 ? 2 : 1);
+            return x >= 50 && x <= 42000 && y >= 50 && y <= 42000;
+        }
+
+        // 按官方 HUB 的 kr() 规则编码单个 DPI 值；编码后必须能无损还原为目标值。
+        static bool EncodeAtkDpiValue(int dpi, out ushort baseValue, out bool mult)
+        {
+            baseValue = 0; mult = false;
+            if (dpi < 50 || dpi > 42000) return false;
+            if (dpi < 40000)
+            {
+                baseValue = (ushort)(dpi - 1);
+                return true;
+            }
+            int half = (dpi % 2 == 0 ? dpi : dpi - 1) / 2;
+            if (half < 1 || half - 1 > 65535) return false;
+            baseValue = (ushort)(half - 1);
+            mult = true;
+            return (baseValue + 1) * 2 == dpi;
+        }
+
+        // mode：0=正常 XY 联动，1=4:3 拉伸（Y=floor(X×1.3333)）。仅修改当前挡位 Y 与对应倍率位。
+        internal static bool TryPrepareAtkDpiStage(byte[] original, int expectedX, int expectedY, int mode,
+            out byte[] updated, out int targetY)
+        {
+            updated = null;
+            targetY = 0;
+            if (original == null || original.Length != 6 || mode < 0 || mode > 1 ||
+                expectedX < 50 || expectedX > 42000 || expectedY < 50 || expectedY > 42000)
+                return false;
+            int x, y;
+            if (!TryDecodeAtkDpiStage(original, out x, out y) || x != expectedX || y != expectedY) return false;
+            int newY = mode == 1 ? DpiModes.CsY(x) : x;
+            if (newY < 50 || newY > 42000) return false;
+            ushort yBase;
+            bool yMult;
+            if (!EncodeAtkDpiValue(newY, out yBase, out yMult)) return false;
+            var after = (byte[])original.Clone();
+            after[2] = (byte)(yBase & 0xFF);
+            after[3] = (byte)(yBase >> 8);
+            after[4] = (byte)((original[4] & ~0x10) | (yMult ? 0x10 : 0));
+            int sum = 0;
+            for (int i = 0; i < 5; i++) sum += after[i];
+            after[5] = (byte)((0x55 - (sum & 0xFF)) & 0xFF);
+            updated = after;
+            targetY = newY;
+            return true;
+        }
+
+        static byte[] ReadAtkStageRaw(Hid.Chan c, ushort address)
+        {
+            byte[] r = null;
+            try { r = c.Atk(AtkFrame(0x08, address, 6, null), 600); } catch { }
+            if (!ValidAtkReply(r, 0x08) || ((r[3] << 8) | r[4]) != address || r[5] != 6) return null;
+            var raw = new byte[6];
+            Array.Copy(r, 6, raw, 0, raw.Length);
+            return raw;
+        }
+
+        static bool WriteAtkStageRaw(Hid.Chan c, ushort address, byte[] raw)
+        {
+            if (c == null || raw == null || raw.Length != 6) return false;
+            byte[] r = null;
+            try { r = c.Atk(AtkFrame(0x07, address, 6, raw), 800); } catch { }
+            return ValidAtkReply(r, 0x07);
+        }
+
+        internal static int DecodeAtkStageIndex(byte[] reply)
+        {
+            if (!ValidAtkReply(reply, 0x08) || reply[3] != 0 || reply[4] != 4 ||
+                reply[5] != 1 || reply[6] > 7) return -1;
+            return reply[6];
+        }
+
+        static bool SetAtkDpiMode(DeviceInfo info, int mode)
+        {
+            using (var c = new Hid.Chan(info.Path))
+            {
+                if (!c.Ok || !MatchesAtkDevice(info.HwId, c.Atk(AtkFrame(0x10, 0, 0, null), 600))) return false;
+                int idx = DecodeAtkStageIndex(c.Atk(AtkFrame(0x08, 0x0004, 1, null), 600));
+                if (idx < 0 || idx > 7 || idx != info.Slot - 1) return false;
+                ushort address = (ushort)(0x1B00 + idx * 6);
+                byte[] original = ReadAtkStageRaw(c, address);
+                byte[] updated;
+                int targetY;
+                if (!TryPrepareAtkDpiStage(original, info.Dpi, info.DpiY, mode, out updated, out targetY)) return false;
+                if (targetY == info.DpiY) return true;
+
+                // 写入 ACK 可能丢失，以回读到的六字节挡位为准。
+                WriteAtkStageRaw(c, address, updated);
+                byte[] actual = null;
+                for (int i = 0; i < 5; i++)
+                {
+                    Thread.Sleep(100);
+                    actual = ReadAtkStageRaw(c, address);
+                    if (actual != null && actual.SequenceEqual(updated)) return true;
+                    if (actual != null && actual.SequenceEqual(original)) return false;
+                }
+
+                // 接收器断开或更换了鼠标时不能把旧挡位写给新设备。
+                if (!MatchesAtkDevice(info.HwId, c.Atk(AtkFrame(0x10, 0, 0, null), 600))) return false;
+                WriteAtkStageRaw(c, address, original);
+                bool restored = false;
+                for (int i = 0; i < 5; i++)
+                {
+                    Thread.Sleep(100);
+                    actual = ReadAtkStageRaw(c, address);
+                    if (actual != null && actual.SequenceEqual(original)) { restored = true; break; }
+                }
+                if (!restored) System.Diagnostics.Debug.WriteLine("ATK DPI mode rollback was not verified for " + info.Name);
+                return false;
+            }
+        }
+
         static int ReadAtkDpi(Hid.Chan c, DeviceInfo device, out int y)
         {
             y = 0;
-            int idx = ReadAtkByte(c, 0x0004);
+            bool supported = device.AtkMotionInterface && SupportsAtkMotion(device.HwId);
+            int idx = supported ? DecodeAtkStageIndex(c.Atk(AtkFrame(0x08, 0x0004, 1, null), 600))
+                                : ReadAtkByte(c, 0x0004);
             if (idx < 0 || idx > 7) return 0;
-            // 已确认支持块读取的 COMpx 型号一次读取 X/Y 原来的四个字节。
-            // 响应不符合原协议时按路径退回旧算法，避免每次展开都重试。
-            if (device.AtkMotionInterface && SupportsAtkMotion(device.HwId) && !singleByteDpi.Contains(device.Path))
+            // 已确认支持块读取的 COMpx 型号一次读取当前挡位的完整六字节（含倍率与校验）。
+            // 响应不符合协议时按路径退回旧算法，避免每次展开都重试。
+            if (supported && !singleByteDpi.Contains(device.Path))
             {
                 ushort address = (ushort)(0x1B00 + idx * 6);
-                byte[] reply = null;
-                try { reply = c.Atk(AtkFrame(8, address, 4, null), 600); } catch { }
+                byte[] raw = ReadAtkStageRaw(c, address);
                 int x;
-                if (DecodeAtkDpi(reply, address, out x, out y)) return x;
+                if (TryDecodeAtkDpiStage(raw, out x, out y))
+                {
+                    device.Slot = idx + 1;
+                    return x;
+                }
+                // 逐字节兜底只显示读数。手动刷新、唤醒或重新接入后重试完整挡位。
+                y = 0;
                 singleByteDpi.Add(device.Path);
             }
             int xLo = ReadAtkByte(c, (ushort)(0x1B00 + idx * 6));
@@ -2685,13 +3123,17 @@ namespace mouseTOOLmrpt
             return data;
         }
 
+        // 接收器可能已重配。写之前重读指纹，禁止用磁盘或十分钟缓存代替。
+        internal static bool MatchesAtkDevice(string hwId, byte[] cid)
+        {
+            return SupportsAtkMotion(hwId) && ValidAtkReply(cid, 0x10) && cid[5] == 3 &&
+                hwId == "atk:" + cid[6].ToString("x2") + cid[7].ToString("x2") + cid[8].ToString("x2");
+        }
+
         internal static bool TrySetAtkMotion(string hwId, int on, Func<byte[], byte[]> transfer)
         {
             if (!SupportsAtkMotion(hwId) || (on != 0 && on != 1)) return false;
-            // 接收器可能已重配。写之前重读指纹，禁止用磁盘或十分钟缓存代替。
-            byte[] cid = transfer(AtkFrame(0x10, 0, 0, null));
-            if (!ValidAtkReply(cid, 0x10) || cid[5] != 3 ||
-                hwId != "atk:" + cid[6].ToString("x2") + cid[7].ToString("x2") + cid[8].ToString("x2")) return false;
+            if (!MatchesAtkDevice(hwId, transfer(AtkFrame(0x10, 0, 0, null)))) return false;
 
             byte[] data = ReadAtkFunctions(transfer);
             if (data == null) return false;
@@ -3766,6 +4208,7 @@ namespace mouseTOOLmrpt
         bool everActivated;
 
         public Action<DeviceInfo, int> RatePickAction;     // 回报率（Hz）
+        public Action<DeviceInfo, int> DpiModePickAction;  // 当前挡位 DPI 模式（0=正常，1=4:3 拉伸）
         public Action<DeviceInfo, int> SensorPickAction;   // 竞技固件（0/1/2）/ 赛场模式（0/1）
         public Action<DeviceInfo, int> SleepPickAction;    // 一级休眠（秒）
         public Action<DeviceInfo, int> K20PickAction;      // Scyrox 20K 模式（0/1）
@@ -3773,6 +4216,7 @@ namespace mouseTOOLmrpt
         public Action<DeviceInfo, int> DarmoModePickAction; // 达摩鲨电竞模式挡位（0/1/2）
         public Action SyncAction;                          // 打开灵敏度换算窗口
         static readonly int[] RateOptions = { 125, 500, 1000, 2000, 4000, 8000 };
+        static readonly int[] DpiModeOptions = { 0, 1 };
         static readonly int[] SensorOptions = { 0, 1, 2 };
         static readonly int[] SwitchOptions = { 0, 1 };
         static readonly int[] SleepOptions = { 10, 15, 20 };
@@ -3783,7 +4227,7 @@ namespace mouseTOOLmrpt
         // 达摩鲨电竞模式挡位：关闭 / 电竞模式 / 超频电竞
         static readonly int[] DarmoModeOptions = { 0, 1, 2 };
         const int OptH = 26;
-        int pickKind;          // 展开的列表：0=无, 1=回报率, 2=竞技固件/赛场/电竞模式, 3=休眠, 5=20K, 7=移动同步
+        int pickKind;          // 展开的列表：0=无, 1=回报率, 2=模式, 3=休眠, 5=20K, 7=移动同步, 8=DPI 模式
         string pickPath;
         float pickX;           // 展开参数所在段的起始 x（展开列表对齐到这里）
         Point anchor;          // 展开前的位置，收起时还原
@@ -3813,6 +4257,7 @@ namespace mouseTOOLmrpt
         static int[] OptionsFor(int kind, DeviceInfo d)
         {
             if (kind == 1) return RateOptions;
+            if (kind == 8) return DpiModeOptions;
             if (kind == 2) return d != null && d.Kind == "Scyrox" ? SwitchOptions
                                : d != null && d.Kind == "Darmo" ? DarmoModeOptions : SensorOptions;
             if (kind == 3) return d != null && d.Kind == "Darmo" ? DarmoSleepOptions : d != null && d.Kind == "Scyrox" ? ScyroxSleepOptions : SleepOptions;
@@ -3822,6 +4267,8 @@ namespace mouseTOOLmrpt
         static string OptionLabel(int kind, int v, DeviceInfo d)
         {
             if (kind == 1) return v + " Hz";
+            if (kind == 8) return v == 1 ? "4:3 拉伸（" + d.Dpi + " × " + DpiModes.CsY(d.Dpi) + " DPI）"
+                                         : "正常 DPI（" + d.Dpi + " × " + d.Dpi + " DPI）";
             if (kind == 2)
             {
                 if (d != null && d.Kind == "Scyrox") return v == 1 ? "开启" : "关闭";
@@ -3836,6 +4283,13 @@ namespace mouseTOOLmrpt
         static bool OptionCurrent(int kind, DeviceInfo d, int v)
         {
             if (kind == 1) return v == d.Rate;
+            if (kind == 8)
+            {
+                if (d.Kind == "Scyrox" && d.DpiIndependent >= 0)
+                    return v == 1 ? d.DpiIndependent == 1 && d.DpiY == DpiModes.CsY(d.Dpi)
+                                  : d.DpiIndependent == 0 && d.DpiY == d.Dpi;
+                return v == 1 ? d.DpiY == DpiModes.CsY(d.Dpi) : d.DpiY == d.Dpi;
+            }
             if (kind == 2) return d.Kind == "Darmo" ? v == Reader.DarmoMode(d) : v == d.SensorMode;
             if (kind == 5) return v == d.K20;
             if (kind == 7) return v == d.MotionSync;
@@ -3874,7 +4328,7 @@ namespace mouseTOOLmrpt
         public void Relayout()
         {
             int h = Pad + Math.Max(Devices.Count, 1) * RowH;
-            if (pickKind == 1 || pickKind == 2 || pickKind == 3 || pickKind == 5 || pickKind == 7)
+            if (pickKind == 1 || pickKind == 2 || pickKind == 3 || pickKind == 5 || pickKind == 7 || pickKind == 8)
                 foreach (var d in Devices)
                     if (d.Path == pickPath) { h += OptCount * OptH; break; }
             h += 8 + (pickKind == 6 ? FooterH + 52 : FooterH) + Pad;   // pickKind=6：指针速度选项展开
@@ -4043,13 +4497,17 @@ namespace mouseTOOLmrpt
                         }
 
                         // 有线/无线已改为电量旁图标、回报率已移到名称后，信息行从 DPI 开始
-                        if (d.Dpi > 0)   // 当前 DPI（只读；ATK 的虚拟偏移用常规字重放在括号里）
+                        if (d.Dpi > 0)   // 支持切换模式的 DPI 与可调的回报率使用相同亮度
                         {
                             bool splitNow = d.Slot >= 1 && DpiProfile.IsSplit(DpiProfile.Get(d.Name), d.Slot);
                             int ratio = DpiModes.RatioMode(d);
                             bool dual = d.DpiY > 0 && d.DpiY != d.Dpi;
+                            bool canDpiMode = Reader.CanWriteDpiMode(d);
+                            bool actDpiMode = canDpiMode && pickKind == 8 && pickPath == d.Path;
                             if (prev) mx += DrawMeta(g, f2, " · ", mx, my, false, false, d, 0, dim, hi);
-                            mx += DrawMeta(g, f2, d.Dpi + (dual ? "×" + d.DpiY : "") + " DPI", mx, my, false, false, d, 0, dim, hi);
+                            if (actDpiMode) pickX = mx;
+                            mx += DrawMeta(g, f2, d.Dpi + (dual ? "×" + d.DpiY : "") + " DPI", mx, my,
+                                canDpiMode, actDpiMode, d, 8, canDpiMode ? Gfx.RateFg : dim, hi);
                             if (splitNow)
                             {
                                 mx += 6;
@@ -4566,9 +5024,11 @@ namespace mouseTOOLmrpt
                     foreach (var d in Devices) if (d.Path == pickPath) { dev = d; break; }
                     if (dev != null)
                     {
-                        if (!dev.Ok || OptionCurrent(pickKind, dev, optVals[i])) { Collapse(); return; }
+                        if (!dev.Ok || (pickKind == 8 && !Reader.CanWriteDpiMode(dev)) ||
+                            OptionCurrent(pickKind, dev, optVals[i])) { Collapse(); return; }
                         Action<DeviceInfo, int> a;
                         if (pickKind == 1) a = RatePickAction;
+                        else if (pickKind == 8) a = DpiModePickAction;
                         else if (pickKind == 2) a = dev.Kind == "Darmo" ? DarmoModePickAction : SensorPickAction;
                         else if (pickKind == 3) a = SleepPickAction;
                         else if (pickKind == 5) a = K20PickAction;
@@ -5699,7 +6159,7 @@ namespace mouseTOOLmrpt
         }
 
         // 轻量轮询不含回报率/竞技模式/休眠，用上一轮完整数据补全，避免面板打开瞬间这些字段消失
-        static void MergeExtras(List<DeviceInfo> prev, List<DeviceInfo> now, RefreshPlan plan = null)
+        internal static void MergeExtras(List<DeviceInfo> prev, List<DeviceInfo> now, RefreshPlan plan = null)
         {
             if (prev == null || prev.Count == 0) return;
             var map = new Dictionary<string, DeviceInfo>(StringComparer.OrdinalIgnoreCase);
@@ -5714,7 +6174,18 @@ namespace mouseTOOLmrpt
                 DeviceInfo p;
                 if (k.Length == 0 || !map.TryGetValue(k, out p) || d.HwId != p.HwId) continue;
                 if (!d.Ok) { d.ReadAtUtc = p.ReadAtUtc; d.Charge = 0; }
-                if (d.Dpi == 0) { d.Dpi = p.Dpi; d.DpiY = p.DpiY; }
+                if (d.Dpi == 0)
+                {
+                    d.Dpi = p.Dpi; d.DpiY = p.DpiY;
+                    // 电量轮询不查挡位。仅同一在线设备沿用完整快照，详情读取失败时不能恢复旧的写权限。
+                    if (d.Ok && p.Ok && d.Kind == p.Kind && d.Path == p.Path &&
+                        d.Slot == 0 && plan != null && plan.For(d.Id) == ReadMode.Battery &&
+                        (d.Kind == "Scyrox" || d.Kind == "ATK"))
+                    {
+                        d.Slot = p.Slot;
+                        d.DpiIndependent = p.DpiIndependent;
+                    }
+                }
                 if (d.DpiOffset == -999) d.DpiOffset = p.DpiOffset;
                 if (d.Rate == 0) d.Rate = p.Rate;
                 if (d.SensorMode < 0) d.SensorMode = p.SensorMode;
@@ -5724,7 +6195,7 @@ namespace mouseTOOLmrpt
                 if (d.ESports < 0) d.ESports = p.ESports;
                 if (d.Boost < 0) d.Boost = p.Boost;
                 if (d.SleepSec < 0) d.SleepSec = p.SleepSec;
-                if (d.Slot == 0) d.Slot = p.Slot;
+                if (d.Slot == 0 && d.Kind != "Scyrox" && d.Kind != "ATK") d.Slot = p.Slot;
                 if (string.IsNullOrEmpty(d.Link)) d.Link = p.Link;
                 if (string.IsNullOrEmpty(d.Firmware)) d.Firmware = p.Firmware;
                 if (d.FeatLen == 0) d.FeatLen = p.FeatLen;
@@ -5831,6 +6302,11 @@ namespace mouseTOOLmrpt
                 else
                 {
                     if (dev.Kind == "ATK" && write == Reader.SetMotionSync) dev.MotionSync = -1;
+                    if (write == Reader.SetDpiMode && (dev.Kind == "ATK" || dev.Kind == "Scyrox"))
+                    {
+                        dev.Slot = 0;
+                        dev.DpiIndependent = -1;
+                    }
                     tray.ShowBalloonTip(3500, "mouseTOOLmrpt", dev.Name + " 设置未确认，请刷新核对。", ToolTipIcon.Warning);
                 }
                 if (popup != null) popup.Invalidate();
@@ -5908,6 +6384,12 @@ namespace mouseTOOLmrpt
             popup.ExitAction = () => ExitApp();
             popup.SetupAction = () => { popup.Close(); OpenSetup(); };
             popup.RatePickAction = (dev, hz) => ChangeSetting(dev, hz, Reader.SetRate, (d, v) => d.Rate = v);
+            popup.DpiModePickAction = (dev, mode) => ChangeSetting(dev, mode, Reader.SetDpiMode,
+                (d, v) =>
+                {
+                    d.DpiY = v == 1 ? DpiModes.CsY(d.Dpi) : d.Dpi;
+                    if (d.Kind == "Scyrox") d.DpiIndependent = v;
+                });
             popup.SensorPickAction = (dev, mode) => ChangeSetting(dev, mode, Reader.SetSensorMode, (d, v) =>
             {
                 d.SensorMode = v;

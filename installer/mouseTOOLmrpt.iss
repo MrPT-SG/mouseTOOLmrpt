@@ -51,7 +51,7 @@ Source: "..\build\release\mouseTOOLmrpt.exe"; DestDir: "{app}"; Flags: ignorever
 Source: "..\build\release\AvatarSetup.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\release\ClickSyncMouseTester.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\release\mouseTOOLmrpt.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\build\release\models.ini"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "..\build\release\models.ini"; DestDir: "{app}"; Flags: ignoreversion; Check: InstallDefaultModels
 Source: "..\build\release\avatar.ini"; DestDir: "{app}"; Flags: onlyifdoesntexist
 Source: "..\build\release\avatar_a9.png"; DestDir: "{app}"; Flags: onlyifdoesntexist
 Source: "..\build\release\avatar_default.png"; DestDir: "{app}"; Flags: onlyifdoesntexist
@@ -78,6 +78,24 @@ Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Description: "启动 mouseTOOL
 [Code]
 var
   UpgradeFromOldName: Boolean;
+
+// 仅覆盖原版未改动的型号表（旧安装包和源码构建分别使用 LF / CRLF）。
+function InstallDefaultModels: Boolean;
+var
+  Path, Digest: String;
+begin
+  Path := ExpandConstant('{app}\models.ini');
+  Result := not FileExists(Path);
+  if Result then Exit;
+  try
+    Digest := GetSHA256OfFile(Path);
+    Result :=
+      (CompareText(Digest, '8BF685E3AB1146F38948BBA02F1DFF63114E95BE3AD0DBC1B2125F3E504922E1') = 0) or
+      (CompareText(Digest, 'C017DDCA624077B930484CB427C2BCD9379E230123F14CC4EA3C43A7BF8C3D36') = 0);
+  except
+    Result := False;
+  end;
+end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

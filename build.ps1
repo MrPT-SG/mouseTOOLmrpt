@@ -6,6 +6,22 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     $output = Join-Path $PSScriptRoot 'build'
     New-Item -ItemType Directory -Path $output -Force | Out-Null
+    $runtimeResources = @(
+        'models.ini','avatar.ini','avatar_a9.png','avatar_default.png','avatar_m3pro.png',
+        'avatar_razer.png','avatar_v12l.png','avatar_v12m.png','avatar_x1.png'
+    )
+    foreach ($file in $runtimeResources) {
+        $source = Join-Path $PSScriptRoot $file
+        if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing runtime resource: $source" }
+        Copy-Item -LiteralPath $source -Destination $output -Force
+    }
+    foreach ($line in Get-Content -LiteralPath (Join-Path $output 'avatar.ini')) {
+        if ($line -match '^\s*([^#;=]+?)\s*=\s*(.+?)\s*$' -and $Matches[1].Trim() -ine 'size' -and $Matches[2][0] -ne '#') {
+            $avatarValue = $Matches[2]
+            $avatarFile = if ([IO.Path]::IsPathRooted($avatarValue)) { $avatarValue } else { Join-Path $output $avatarValue }
+            if (!(Test-Path -LiteralPath $avatarFile -PathType Leaf)) { throw "Avatar resource referenced by avatar.ini is missing: $avatarFile" }
+        }
+    }
     $sources = @('mouseTOOLmrpt.cs','ActiveMouse.cs','RefreshProfiles.cs','BatteryComparison.cs','PortableConfig.cs','DeviceSettingsForm.cs','ReleaseCheck.cs')
     $common = @('/nologo','/platform:anycpu','/langversion:5','/optimize+','/codepage:65001','/r:System.dll','/r:System.Core.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.Net.Http.dll','/r:System.Runtime.Serialization.dll')
     & $compiler @common /target:winexe /main:mouseTOOLmrpt.Program /win32icon:mouseTOOLmrpt.ico /out:build\mouseTOOLmrpt.exe @sources
