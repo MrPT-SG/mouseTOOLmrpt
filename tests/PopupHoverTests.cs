@@ -114,10 +114,11 @@ namespace mouseTOOLmrpt
             Ui.Scale = scale;
             using (var form = new PopupForm())
             {
-                foreach (string kind in new[] { "ATK", "Scyrox" })
+                foreach (string kind in new[] { "Razer", "ATK", "Scyrox" })
                 {
                     var d = new DeviceInfo { Kind = kind, Name = kind, Id = kind, Path = kind,
-                        HwId = kind == "ATK" ? "atk:01361e" : "395a:0006", Ok = true,
+                        HwId = kind == "Razer" ? "1532:00e6" : kind == "ATK" ? "atk:01361e" : "395a:0006", Ok = true,
+                        FeatLen = (ushort)(kind == "Razer" ? 90 : 0),
                         WriteCaps = "rate,sleep,dpi", AtkMotionInterface = kind == "ATK", Level = 90,
                         Rate = 4000, SleepSec = 60, Dpi = 808, DpiY = 808, Slot = 1,
                         DpiIndependent = kind == "Scyrox" ? 0 : -1 };
@@ -125,8 +126,13 @@ namespace mouseTOOLmrpt
                 }
                 foreach (var d in form.Devices)
                 {
-                    foreach (int mode in new[] { 1, 0 })
+                    d.DpiY = 1077; // 旧版的奇数值必须可以手动更新，不能被当作已选中的新值。
+                    if (d.Kind == "Scyrox") d.DpiIndependent = 1;
+                    foreach (int mode in new[] { DpiModes.Stretch43, DpiModes.Stretch43, DpiModes.Stretch1610,
+                        DpiModes.Stretch1610, DpiModes.Normal, DpiModes.Normal })
                     {
+                        int before = d.DpiY;
+                        int target = new[] { 808, 1076, 896 }[mode];
                         int received = -1;
                         form.DpiModePickAction = (dev, value) => { received = dev == d ? value : -2; };
                         Paint(form);
@@ -140,14 +146,17 @@ namespace mouseTOOLmrpt
                         Click(form, Field<List<Rectangle>>(form, "metaRects")[index]);
                         Paint(form);
                         var values = Field<List<int>>(form, "optVals");
-                        if (values.Count != 2 || values[0] != 0 || values[1] != 1 || received != -1)
-                            throw new Exception("Expected normal and 4:3; opening must not select a value");
+                        if (values.Count != 3 || values[0] != DpiModes.Normal ||
+                            values[1] != DpiModes.Stretch43 || values[2] != DpiModes.Stretch1610 || received != -1 || d.DpiY != before)
+                            throw new Exception("Expected normal, 4:3, and 16:10; opening must not select a value");
                         checks++;
                         Click(form, Field<List<Rectangle>>(form, "optRects")[mode]);
-                        if (received != mode) throw new Exception("Wrong DPI action for " + d.Kind);
+                        if (received != (before == target ? -1 : mode)) throw new Exception("Wrong DPI action for " + d.Kind);
                         checks++;
-                        d.DpiY = mode == 1 ? 1077 : 808;
-                        if (d.Kind == "Scyrox") d.DpiIndependent = mode;
+                        if (received >= 0) DpiModes.ApplyConfirmed(d, received);
+                        if (d.DpiY != target || d.Dpi != 808 || !Reader.CanWriteDpiMode(d))
+                            throw new Exception("DPI state mismatch after " + mode + " on " + d.Kind);
+                        checks++;
                         form.Collapse();
                     }
                     d.WriteCaps = "none";

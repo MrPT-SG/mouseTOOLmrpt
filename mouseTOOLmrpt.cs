@@ -652,22 +652,53 @@ namespace mouseTOOLmrpt
         }
     }
 
-    // 拉伸匹配的只读识别：按当前 X/Y 判断是 4:3 / 16:10（不改写设备）
+    // 以 16:9 屏幕为基准，菜单预览、写入和回读识别使用同一套 DPI 换算。
     static class DpiModes
     {
-        public const double CsFactor = 1.3333;
-        public const double WideFactor = 10.0 / 9.0;   // 16:10 拉伸到 16:9 的横向补偿
+        public const int Normal = 0;
+        public const int Stretch43 = 1;
+        public const int Stretch1610 = 2;
 
-        public static int CsY(int x) { return (int)Math.Floor(x * CsFactor); }
-        public static int WideY(int x) { return (int)Math.Floor(x * WideFactor); }
+        public static bool IsValid(int mode)
+        {
+            return mode == Normal || mode == Stretch43 || mode == Stretch1610;
+        }
+
+        // 两种拉伸都先以正整数除法向下取整，奇数再减一。正常模式保留 X 原值。
+        static int FloorEven(long y) { return (int)(y & ~1L); }
+        public static int CsY(int x) { return FloorEven(x * 13333L / 10000); }
+        public static int WideY(int x) { return FloorEven(x * 10L / 9); }
+
+        public static int YForMode(int x, int mode)
+        {
+            if (mode == Normal) return x;
+            if (mode == Stretch43) return CsY(x);
+            if (mode == Stretch1610) return WideY(x);
+            return 0;
+        }
+
+        public static byte IndependentForMode(int mode) { return (byte)(mode == Normal ? 0 : 1); }
+
+        public static void ApplyConfirmed(DeviceInfo d, int mode)
+        {
+            d.DpiY = YForMode(d.Dpi, mode);
+            if (d.Kind == "Scyrox") d.DpiIndependent = IndependentForMode(mode);
+        }
+
+        public static string Label(int mode)
+        {
+            if (mode == Stretch43) return "4:3 拉伸";
+            if (mode == Stretch1610) return "16:10 拉伸";
+            return "正常 DPI";
+        }
 
         // 当前快照的拉伸比例：0=联动/其它，1=4:3，2=16:10（独立挡位不参与识别）
         public static int RatioMode(DeviceInfo d)
         {
             if (d == null || d.Dpi <= 0 || d.DpiY <= 0 || d.DpiY == d.Dpi) return 0;
             if (d.Slot >= 1 && DpiProfile.IsSplit(DpiProfile.Get(d.Name), d.Slot)) return 0;
-            if (d.DpiY == CsY(d.Dpi)) return 1;
-            if (d.DpiY == WideY(d.Dpi)) return 2;
+            if (d.DpiY == CsY(d.Dpi)) return Stretch43;
+            if (d.DpiY == WideY(d.Dpi)) return Stretch1610;
             return 0;
         }
     }
@@ -1612,7 +1643,7 @@ namespace mouseTOOLmrpt
         // 设置当前 DPI 挡位的 X/Y 模式。仅更新当前挡位的 Y，完整保留其余挡位和配置。
         public static bool SetDpiMode(DeviceInfo info, int mode)
         {
-            if (!CanWriteDpiMode(info) || mode < 0 || mode > 1 || string.IsNullOrEmpty(info.Path)) return false;
+            if (!CanWriteDpiMode(info) || !DpiModes.IsValid(mode) || string.IsNullOrEmpty(info.Path)) return false;
             if (info.Kind == "Scyrox") return SetScyroxDpiMode(info, mode);
             if (info.Kind == "ATK") return SetAtkDpiMode(info, mode);
             using (var c = new Hid.Chan(info.Path, info.FeatLen))
@@ -2047,15 +2078,6 @@ namespace mouseTOOLmrpt
             return 0;
         }
 
-        // CS2 4:3 拉伸专用挡位：X/Y 不相等且长短轴比例 ≈ 1.3333（容差 1.5%）
-        public static bool IsCs2Stage(int x, int y)
-        {
-            if (x <= 0 || y <= 0) return false;
-            int hi = Math.Max(x, y), lo = Math.Min(x, y);
-            if (hi - lo < 40) return false;   // 排除数值接近、只是取整误差的等比挡位
-            return Math.Abs(hi / (double)lo - 4.0 / 3.0) <= 0.015;
-        }
-
         // Razer DPI 挡位表（04/86 读、04/06 写）：38 字节参数
         // [0]=保留 [1]=当前挡位(1-5) [2]=挡位数量，之后 5 组 × 7 字节
         // [挡位号][X 高][X 低][Y 高][Y 低][0][0]
@@ -2068,14 +2090,14 @@ namespace mouseTOOLmrpt
             return r;
         }
 
-        // mode：0=正常 XY 联动，1=4:3 拉伸（Y=floor(X×1.3333)）。仅修改当前挡位的 Y 字段。
+        // mode：0=正常 XY 联动，1=4:3 拉伸，2=16:10 拉伸。仅修改当前挡位的 Y 字段。
         internal static bool TryPrepareRazerDpiStage(byte[] response, int slot, int expectedX, int expectedY,
             int mode, out byte[] original, out byte[] updated, out int targetY)
         {
             original = updated = null;
             targetY = 0;
             if (response == null || response.Length < 9 + RazerStageLen || response[1] != 0x02 ||
-                slot < 1 || slot > 5 || mode < 0 || mode > 1 || expectedX < 50 || expectedX > 65535 ||
+                slot < 1 || slot > 5 || !DpiModes.IsValid(mode) || expectedX < 50 || expectedX > 65535 ||
                 expectedY < 50 || expectedY > 65535)
                 return false;
 
@@ -2089,7 +2111,7 @@ namespace mouseTOOLmrpt
             int y = (before[offset + 3] << 8) | before[offset + 4];
             if (x != expectedX || y != expectedY) return false;
 
-            int newY = mode == 1 ? DpiModes.CsY(x) : x;
+            int newY = DpiModes.YForMode(x, mode);
             if (newY < 50 || newY > 65535) return false;
             var after = (byte[])before.Clone();
             after[offset + 3] = (byte)(newY >> 8);
@@ -2373,16 +2395,17 @@ namespace mouseTOOLmrpt
             if (original == null || original.Slots < 1 || original.Slots > 6 || original.ActiveCount < 1 ||
                 original.ActiveCount > original.Slots || original.Slot != expectedSlot ||
                 expectedSlot < 0 || expectedSlot >= original.ActiveCount || expectedX < 100 || expectedX > 50000 ||
-                expectedY < 100 || expectedY > 50000 || expectedIndependent < 0 || expectedIndependent > 1 || mode < 0 || mode > 1)
+                expectedY < 100 || expectedY > 50000 || expectedIndependent < 0 || expectedIndependent > 1 ||
+                !DpiModes.IsValid(mode))
                 return false;
             int currentY = original.Independent[expectedSlot] == 1 ? original.Y[expectedSlot] : original.X[expectedSlot];
             if (original.X[expectedSlot] != expectedX || currentY != expectedY || original.Independent[expectedSlot] != expectedIndependent) return false;
-            int targetY = mode == 1 ? DpiModes.CsY(expectedX) : expectedX;
+            int targetY = DpiModes.YForMode(expectedX, mode);
             if (targetY < 100 || targetY > 50000) return false;
             updated = new ScyroxDpiState { Slots = original.Slots, ActiveCount = original.ActiveCount, Slot = original.Slot, X = (int[])original.X.Clone(),
                 Y = (int[])original.Y.Clone(), Independent = (byte[])original.Independent.Clone() };
             updated.Y[expectedSlot] = targetY;
-            updated.Independent[expectedSlot] = (byte)mode;
+            updated.Independent[expectedSlot] = DpiModes.IndependentForMode(mode);
             return true;
         }
 
@@ -2889,18 +2912,18 @@ namespace mouseTOOLmrpt
             return (baseValue + 1) * 2 == dpi;
         }
 
-        // mode：0=正常 XY 联动，1=4:3 拉伸（Y=floor(X×1.3333)）。仅修改当前挡位 Y 与对应倍率位。
+        // mode：0=正常 XY 联动，1=4:3 拉伸，2=16:10 拉伸。仅修改当前挡位 Y 与对应倍率位。
         internal static bool TryPrepareAtkDpiStage(byte[] original, int expectedX, int expectedY, int mode,
             out byte[] updated, out int targetY)
         {
             updated = null;
             targetY = 0;
-            if (original == null || original.Length != 6 || mode < 0 || mode > 1 ||
+            if (original == null || original.Length != 6 || !DpiModes.IsValid(mode) ||
                 expectedX < 50 || expectedX > 42000 || expectedY < 50 || expectedY > 42000)
                 return false;
             int x, y;
             if (!TryDecodeAtkDpiStage(original, out x, out y) || x != expectedX || y != expectedY) return false;
-            int newY = mode == 1 ? DpiModes.CsY(x) : x;
+            int newY = DpiModes.YForMode(x, mode);
             if (newY < 50 || newY > 42000) return false;
             ushort yBase;
             bool yMult;
@@ -4208,7 +4231,7 @@ namespace mouseTOOLmrpt
         bool everActivated;
 
         public Action<DeviceInfo, int> RatePickAction;     // 回报率（Hz）
-        public Action<DeviceInfo, int> DpiModePickAction;  // 当前挡位 DPI 模式（0=正常，1=4:3 拉伸）
+        public Action<DeviceInfo, int> DpiModePickAction;  // 当前挡位 DPI 模式（0=正常，1=4:3，2=16:10）
         public Action<DeviceInfo, int> SensorPickAction;   // 竞技固件（0/1/2）/ 赛场模式（0/1）
         public Action<DeviceInfo, int> SleepPickAction;    // 一级休眠（秒）
         public Action<DeviceInfo, int> K20PickAction;      // Scyrox 20K 模式（0/1）
@@ -4216,7 +4239,7 @@ namespace mouseTOOLmrpt
         public Action<DeviceInfo, int> DarmoModePickAction; // 达摩鲨电竞模式挡位（0/1/2）
         public Action SyncAction;                          // 打开灵敏度换算窗口
         static readonly int[] RateOptions = { 125, 500, 1000, 2000, 4000, 8000 };
-        static readonly int[] DpiModeOptions = { 0, 1 };
+        static readonly int[] DpiModeOptions = { DpiModes.Normal, DpiModes.Stretch43, DpiModes.Stretch1610 };
         static readonly int[] SensorOptions = { 0, 1, 2 };
         static readonly int[] SwitchOptions = { 0, 1 };
         static readonly int[] SleepOptions = { 10, 15, 20 };
@@ -4267,8 +4290,7 @@ namespace mouseTOOLmrpt
         static string OptionLabel(int kind, int v, DeviceInfo d)
         {
             if (kind == 1) return v + " Hz";
-            if (kind == 8) return v == 1 ? "4:3 拉伸（" + d.Dpi + " × " + DpiModes.CsY(d.Dpi) + " DPI）"
-                                         : "正常 DPI（" + d.Dpi + " × " + d.Dpi + " DPI）";
+            if (kind == 8) return DpiModes.Label(v) + "（" + d.Dpi + " × " + DpiModes.YForMode(d.Dpi, v) + " DPI）";
             if (kind == 2)
             {
                 if (d != null && d.Kind == "Scyrox") return v == 1 ? "开启" : "关闭";
@@ -4285,10 +4307,9 @@ namespace mouseTOOLmrpt
             if (kind == 1) return v == d.Rate;
             if (kind == 8)
             {
-                if (d.Kind == "Scyrox" && d.DpiIndependent >= 0)
-                    return v == 1 ? d.DpiIndependent == 1 && d.DpiY == DpiModes.CsY(d.Dpi)
-                                  : d.DpiIndependent == 0 && d.DpiY == d.Dpi;
-                return v == 1 ? d.DpiY == DpiModes.CsY(d.Dpi) : d.DpiY == d.Dpi;
+                int targetY = DpiModes.YForMode(d.Dpi, v);
+                if (targetY <= 0 || d.DpiY != targetY) return false;
+                return d.Kind != "Scyrox" || d.DpiIndependent == DpiModes.IndependentForMode(v);
             }
             if (kind == 2) return d.Kind == "Darmo" ? v == Reader.DarmoMode(d) : v == d.SensorMode;
             if (kind == 5) return v == d.K20;
@@ -4516,8 +4537,8 @@ namespace mouseTOOLmrpt
                             else if (ratio > 0)
                             {
                                 mx += 6;
-                                mx += DrawStretchBadge(g, mx, my, ratio == 2 ? "16:10 拉伸" : "4:3 拉伸",
-                                    ratio == 2 ? Color.FromArgb(112, 178, 240) : Color.FromArgb(246, 178, 64));
+                                mx += DrawStretchBadge(g, mx, my, DpiModes.Label(ratio),
+                                    ratio == DpiModes.Stretch1610 ? Color.FromArgb(112, 178, 240) : Color.FromArgb(246, 178, 64));
                             }
                             if (d.DpiOffset != 0 && d.DpiOffset >= -20 && d.DpiOffset <= 20)
                             {
@@ -6384,12 +6405,7 @@ namespace mouseTOOLmrpt
             popup.ExitAction = () => ExitApp();
             popup.SetupAction = () => { popup.Close(); OpenSetup(); };
             popup.RatePickAction = (dev, hz) => ChangeSetting(dev, hz, Reader.SetRate, (d, v) => d.Rate = v);
-            popup.DpiModePickAction = (dev, mode) => ChangeSetting(dev, mode, Reader.SetDpiMode,
-                (d, v) =>
-                {
-                    d.DpiY = v == 1 ? DpiModes.CsY(d.Dpi) : d.Dpi;
-                    if (d.Kind == "Scyrox") d.DpiIndependent = v;
-                });
+            popup.DpiModePickAction = (dev, mode) => ChangeSetting(dev, mode, Reader.SetDpiMode, DpiModes.ApplyConfirmed);
             popup.SensorPickAction = (dev, mode) => ChangeSetting(dev, mode, Reader.SetSensorMode, (d, v) =>
             {
                 d.SensorMode = v;
@@ -6882,6 +6898,13 @@ namespace mouseTOOLmrpt
     {
         [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
 
+        internal static string DpiReading(DeviceInfo d, string unit)
+        {
+            int mode = DpiModes.RatioMode(d);
+            string axes = d.DpiY > 0 && d.DpiY != d.Dpi ? "x" + d.DpiY : "";
+            return d.Dpi + axes + unit + (mode == 0 ? "" : "(" + DpiModes.Label(mode) + "匹配)");
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -6897,8 +6920,8 @@ namespace mouseTOOLmrpt
                     Console.WriteLine(string.Format("第{0}次: 总 {1}ms  枚举 {2}  雷蛇 {3}  ATK {4}  达摩鲨 {5}  设备 {6}",
                         i + 1, Environment.TickCount - t0, Reader.MsEnum, Reader.MsRazer, Reader.MsAtk, Reader.MsDarmo, list.Count));
                     foreach (var d in list)
-                        Console.WriteLine("   " + d.Kind + " " + d.Name + "  " + (!d.Ok ? d.OfflineLabel : Reader.IsNoBattery(d) ? "有线" : d.Level + "%") + "  dpi=" + d.Dpi
-                            + (Reader.IsCs2Stage(d.Dpi, d.DpiY) ? "x" + d.DpiY + "(4:3 拉伸匹配)" : ""));
+                        Console.WriteLine("   " + d.Kind + " " + d.Name + "  " + (!d.Ok ? d.OfflineLabel : Reader.IsNoBattery(d) ? "有线" : d.Level + "%")
+                            + "  dpi=" + DpiReading(d, ""));
                 }
                 Console.Out.Flush();
                 return;
@@ -6929,9 +6952,7 @@ namespace mouseTOOLmrpt
                         int dm = Reader.DarmoMode(d);
                         extra += "  motion=" + d.MotionSync + "  mode=" + (dm == 2 ? "超频电竞" : dm == 1 ? "电竞模式" : dm == 0 ? "关闭" : "?");
                     }
-                    if (d.Dpi > 0) extra += Reader.IsCs2Stage(d.Dpi, d.DpiY)
-                        ? "  " + d.Dpi + "x" + d.DpiY + "dpi(4:3 拉伸匹配)"
-                        : "  " + d.Dpi + "dpi";
+                    if (d.Dpi > 0) extra += "  " + DpiReading(d, "dpi");
                     if (!string.IsNullOrEmpty(d.Firmware)) extra += "  fw " + d.Firmware;
                     if (d.DpiOffset >= -20 && d.DpiOffset <= 20)
                         extra += "  offset" + (d.DpiOffset >= 0 ? "+" + d.DpiOffset : d.DpiOffset.ToString());

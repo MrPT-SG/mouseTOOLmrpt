@@ -111,37 +111,65 @@ namespace mouseTOOLmrpt
                 single, ScyroxIndependentPacket(realSplits), out rejected), "corrupt XY response");
             Reader.ScyroxDpiState enabled, disabled;
             Check(Reader.TryPrepareScyroxDpiMode(realState, 0, 808, 808, 0, 1, out enabled) &&
-                enabled.Y[0] == 1077 && enabled.Independent[0] == 1 && enabled.ActiveCount == 1,
+                enabled.Y[0] == 1076 && enabled.Independent[0] == 1 && enabled.ActiveCount == 1,
                 "V12 M one active stage to 4:3");
-            Check(Reader.TryPrepareScyroxDpiMode(enabled, 0, 808, 1077, 1, 0, out disabled) &&
+            Check(Reader.TryPrepareScyroxDpiMode(enabled, 0, 808, 1076, 1, 0, out disabled) &&
                 disabled.Y[0] == 808 && disabled.Independent[0] == 0 && disabled.ActiveCount == 1,
                 "V12 M one active stage back to normal");
             Check(enabled.X.SequenceEqual(realState.X) && disabled.Y.Skip(1).SequenceEqual(realState.Y.Skip(1))
                 && disabled.Independent.SequenceEqual(realState.Independent), "inactive slots unchanged");
+            Reader.ScyroxDpiState wide;
+            Check(Reader.TryPrepareScyroxDpiMode(realState, 0, 808, 808, 0,
+                DpiModes.Stretch1610, out wide) && wide.Y[0] == 896 && wide.Independent[0] == 1 &&
+                wide.ActiveCount == 1, "V12 M one active stage to 16:10");
 
             Reader.ScyroxDpiState stretched;
             Check(Reader.TryPrepareScyroxDpiMode(original, 1, 1200, 1500, 1, 1, out stretched), "prepare Scyrox 4:3 mode");
-            Check(stretched.Y[1] == 1599 && stretched.Independent[1] == 1, "4:3 updates Y and enables split");
+            Check(stretched.Y[1] == 1598 && stretched.Independent[1] == 1, "4:3 rounds down to an even Y and enables split");
             Check(stretched.X[0] == original.X[0] && stretched.Y[0] == original.Y[0] &&
                 stretched.Independent[0] == original.Independent[0] && stretched.Y[2] == original.Y[2],
                 "other Scyrox stages are preserved");
 
             byte[] xyFrame = Reader.ScyroxDpiXYFrame(stretched);
             Check(xyFrame[1] == 0x23 && xyFrame[3] == 5 && xyFrame[4] == 1 &&
-                (xyFrame[11] | (xyFrame[12] << 8)) == 1599, "Scyrox 0x23 full-table frame");
+                (xyFrame[11] | (xyFrame[12] << 8)) == 1598, "Scyrox 0x23 full-table frame");
             byte[] splitFrame = Reader.ScyroxDpiIndependentFrame(stretched);
             Check(splitFrame[1] == 0x25 && splitFrame[3] == 5 && splitFrame[4] == 0 &&
                 splitFrame[5] == 1 && splitFrame[6] == 0, "Scyrox 0x25 full switch table");
+            Check(Reader.TryPrepareScyroxDpiMode(stretched, 1, 1200, 1598, 1,
+                DpiModes.Stretch1610, out wide) && wide.Y[1] == 1332 && wide.Independent[1] == 1 &&
+                wide.Y[0] == original.Y[0] && wide.Y[2] == original.Y[2],
+                "16:10 updates current Scyrox stage and enables split");
+            xyFrame = Reader.ScyroxDpiXYFrame(wide);
+            splitFrame = Reader.ScyroxDpiIndependentFrame(wide);
+            Check((xyFrame[11] | (xyFrame[12] << 8)) == 1332 &&
+                splitFrame.Skip(4).Take(5).SequenceEqual(splits), "Scyrox 16:10 sends only binary independent flags");
 
             Reader.ScyroxDpiState normal;
-            Check(Reader.TryPrepareScyroxDpiMode(stretched, 1, 1200, 1599, 1, 0, out normal) &&
+            Check(Reader.TryPrepareScyroxDpiMode(wide, 1, 1200, 1332, 1, DpiModes.Normal, out normal) &&
+                normal.Y[1] == 1200 && normal.Independent[1] == 0, "Scyrox 16:10 back to normal");
+            Check(Reader.TryPrepareScyroxDpiMode(stretched, 1, 1200, 1598, 1, 0, out normal) &&
                 normal.Y[1] == 1200 && normal.Independent[1] == 0, "normal mode writes Y=X and disables split");
             Check(!Reader.TryPrepareScyroxDpiMode(original, 0, 1200, 1500, 1, 1, out normal),
                 "stale current stage rejected");
             Check(!Reader.TryPrepareScyroxDpiMode(original, 1, 1200, 1500, 0, 1, out normal),
                 "stale split state rejected");
-            Check(!Reader.TryPrepareScyroxDpiMode(original, 1, 1200, 1500, 1, 2, out normal),
+            Check(!Reader.TryPrepareScyroxDpiMode(original, 1, 1200, 1500, 1, 3, out normal),
                 "unknown mode rejected");
+
+            int[] six = { 800, 1200, 1600, 3200, 6400, 808 };
+            byte[] flags = { 1, 0, 0, 1, 0, 0 };
+            Reader.ScyroxDpiState last;
+            Check(Reader.TryDecodeScyroxDpiState(ScyroxDpiReply(5, 6, six),
+                ScyroxXYPacket(5, 6, six, six), ScyroxIndependentPacket(flags), out last),
+                "decode six active slots");
+            Check(Reader.TryPrepareScyroxDpiMode(last, 5, 808, 808, 0, DpiModes.Stretch1610, out wide) &&
+                wide.Y[5] == 896 && wide.Independent[5] == 1 && wide.X.SequenceEqual(six) &&
+                wide.Y.Take(5).SequenceEqual(six.Take(5)) && wide.Independent.Take(5).SequenceEqual(flags.Take(5)) &&
+                last.Y[5] == 808 && last.Independent[5] == 0, "change only sixth stage, keep rollback snapshot");
+            last.X[5] = last.Y[5] = 46000;
+            Check(!Reader.TryPrepareScyroxDpiMode(last, 5, 46000, 46000, 0, DpiModes.Stretch1610, out wide),
+                "Scyrox oversized 16:10 target rejected");
 
             var scyrox = new DeviceInfo { Kind = "Scyrox", Ok = true, WriteCaps = "rate,sensor,sleep,dpi",
                 Slot = 2, Dpi = 1200, DpiY = 1500, DpiIndependent = 1 };
@@ -181,15 +209,21 @@ namespace mouseTOOLmrpt
             int targetY;
             Check(Reader.TryPrepareAtkDpiStage(original, 808, 808, 1, out updated, out targetY),
                 "prepare ATK current stage for 4:3");
-            Check(targetY == 1077, "ATK 4:3 target uses floor(X * 1.3333)");
+            Check(targetY == 1076, "ATK 4:3 target rounds the floored DPI down to even");
             Check(updated.Length == 6 && updated[0] == original[0] && updated[1] == original[1] &&
                 updated[4] == original[4], "ATK X bytes and other flags preserved");
             Check(updated[2] != original[2] || updated[3] != original[3] || updated[5] != original[5],
                 "ATK Y bytes and CRC updated");
-            Check(Reader.TryDecodeAtkDpiStage(updated, out x, out y) && x == 808 && y == 1077,
+            Check(Reader.TryDecodeAtkDpiStage(updated, out x, out y) && x == 808 && y == 1076,
                 "ATK updated stage decodes to 4:3");
 
-            Check(Reader.TryPrepareAtkDpiStage(updated, 808, 1077, 0, out original, out targetY) &&
+            byte[] wide;
+            Check(Reader.TryPrepareAtkDpiStage(updated, 808, 1076, DpiModes.Stretch1610, out wide, out targetY) && targetY == 896,
+                "ATK 16:10 target rounds down to even");
+            Check(Reader.TryDecodeAtkDpiStage(wide, out x, out y) && x == 808 && y == 896,
+                "ATK 16:10 stage decodes with independent Y");
+
+            Check(Reader.TryPrepareAtkDpiStage(updated, 808, 1076, 0, out original, out targetY) &&
                 targetY == 808 && original.SequenceEqual(new byte[] { 0x27, 0x03, 0x27, 0x03, 0x00, 0x01 }),
                 "ATK normal mode restores Y=X and clears Y multiplier");
 
@@ -203,12 +237,20 @@ namespace mouseTOOLmrpt
                 "ATK stale X snapshot rejected");
             Check(!Reader.TryPrepareAtkDpiStage(AtkStage(808, 1077, 0), 808, 1076, 1, out updated, out targetY),
                 "ATK stale Y snapshot rejected");
-            Check(!Reader.TryPrepareAtkDpiStage(original, 808, 808, 2, out updated, out targetY),
+            Check(Reader.TryPrepareAtkDpiStage(AtkStage(808, 1077, 0), 808, 1077, DpiModes.Stretch43,
+                out updated, out targetY) && targetY == 1076, "ATK can correct legacy odd 4:3 Y when selected");
+            Check(Reader.TryPrepareAtkDpiStage(AtkStage(36001, 36001, 0x04), 36001, 36001, DpiModes.Stretch1610,
+                out updated, out targetY) && targetY == 40000 && updated[4] == 0x14 &&
+                Reader.TryDecodeAtkDpiStage(updated, out x, out y) && x == 36001 && y == 40000,
+                "ATK 16:10 rounds 40001 down before encoding the multiplier and preserves odd X");
+            Check(!Reader.TryPrepareAtkDpiStage(original, 808, 808, 3, out updated, out targetY),
                 "ATK unknown mode rejected");
             Check(!Reader.TryPrepareAtkDpiStage(new byte[] { 0x27, 0x03, 0x27, 0x03, 0x00, 0x02 },
                 808, 808, 1, out updated, out targetY), "ATK bad CRC rejected before write");
             Check(!Reader.TryPrepareAtkDpiStage(AtkStage(32000, 32000, 0), 32000, 32000, 1, out updated, out targetY),
                 "ATK oversized 4:3 target rejected");
+            Check(!Reader.TryPrepareAtkDpiStage(AtkStage(40000, 40000, 0), 40000, 40000,
+                DpiModes.Stretch1610, out updated, out targetY), "ATK oversized 16:10 target rejected");
 
             var atk = new DeviceInfo { Kind = "ATK", Ok = true, AtkMotionInterface = true, HwId = "atk:01361e",
                 WriteCaps = "rate,sensor,sleep,motion,dpi", Slot = 1, Dpi = 808, DpiY = 808 };
@@ -264,11 +306,13 @@ namespace mouseTOOLmrpt
                 Func<DeviceInfo> row = () => new DeviceInfo { Kind = kind, Id = "mouse", Path = "hid",
                     HwId = kind == "ATK" ? "atk:01361e" : "395a:0006", AtkMotionInterface = kind == "ATK",
                     Ok = true, WriteCaps = "rate,dpi" };
-                foreach (int mode in new[] { 0, 1 })
+                foreach (int mode in new[] { 0, 1, 2 })
                 {
                     var d = row();
-                    d.Dpi = 808; d.DpiY = mode == 0 ? 808 : 1077; d.Slot = 1;
-                    if (kind == "Scyrox") d.DpiIndependent = mode;
+                    d.Dpi = 808; d.Slot = 1;
+                    DpiModes.ApplyConfirmed(d, mode);
+                    Check(d.Dpi == 808 && DpiModes.RatioMode(d) == mode &&
+                        d.DpiIndependent == (kind == "Scyrox" ? (mode == 0 ? 0 : 1) : -1), kind + " confirmed display");
                     var light = Refresh(d, row(), ReadMode.Battery);
                     light = Refresh(light, row(), ReadMode.Battery);
                     Check(Reader.CanWriteDpiMode(light) && light.Slot == 1 && light.DpiY == d.DpiY &&
@@ -290,8 +334,27 @@ namespace mouseTOOLmrpt
 
         public static int Main()
         {
-            Check(DpiModes.CsY(800) == 1066, "4:3 Y DPI uses floor(X * 1.3333)");
-            Check(DpiModes.CsY(1500) == 1999, "fractional Y DPI rounds down");
+            Check(DpiModes.CsY(800) == 1066, "4:3 even Y DPI uses floor(X * 1.3333)");
+            Check(DpiModes.CsY(808) == 1076 && (DpiModes.CsY(808) & 1) == 0,
+                "odd 4:3 floor result is reduced to even");
+            Check(DpiModes.CsY(1500) == 1998 && (DpiModes.CsY(1500) & 1) == 0,
+                "fractional 4:3 result floors and reduces odd value to even");
+            Check(DpiModes.WideY(800) == 888 && DpiModes.WideY(900) == 1000,
+                "16:10 keeps even results unchanged");
+            Check(DpiModes.WideY(1000) == 1110 && DpiModes.WideY(1600) == 1776,
+                "16:10 reduces odd results to even");
+            Check(DpiModes.YForMode(808, DpiModes.Normal) == 808 &&
+                DpiModes.YForMode(808, DpiModes.Stretch43) == 1076 &&
+                DpiModes.YForMode(808, DpiModes.Stretch1610) == 896 &&
+                DpiModes.YForMode(808, 3) == 0, "all supported DPI mode targets");
+            Check(DpiModes.IsValid(0) && DpiModes.IsValid(1) && DpiModes.IsValid(2) &&
+                !DpiModes.IsValid(-1) && !DpiModes.IsValid(3), "only the three menu modes are valid");
+            Check(DpiModes.YForMode(801, DpiModes.Normal) == 801, "normal mode leaves odd X unchanged");
+            Check(Program.DpiReading(new DeviceInfo { Dpi = 808, DpiY = 1076 }, "dpi") == "808x1076dpi(4:3 拉伸匹配)" &&
+                Program.DpiReading(new DeviceInfo { Dpi = 808, DpiY = 896 }, "") == "808x896(16:10 拉伸匹配)" &&
+                Program.DpiReading(new DeviceInfo { Dpi = 808, DpiY = 897 }, "dpi") == "808x897dpi" &&
+                Program.DpiReading(new DeviceInfo { Dpi = 808, DpiY = 1077 }, "dpi") == "808x1077dpi",
+                "diagnostics show the actual axes and label only exact matches");
 
             var response = Response(2, 3, 800, 800);
             byte[] original, updated;
@@ -308,6 +371,16 @@ namespace mouseTOOLmrpt
             }
             Check(changed == 2, "only Y value bytes differ");
 
+            Check(Reader.TryPrepareRazerDpiStage(Response(2, 3, 808, 1077), 2, 808, 1077, DpiModes.Stretch43,
+                out original, out updated, out targetY) && targetY == 1076 && (updated[13] << 8 | updated[14]) == 1076,
+                "Razer reselecting legacy 4:3 applies even rounding");
+            Check(Reader.TryPrepareRazerDpiStage(Response(2, 3, 808, 897), 2, 808, 897, DpiModes.Stretch1610,
+                out original, out updated, out targetY) && targetY == 896 && (updated[13] << 8 | updated[14]) == 896,
+                "Razer reselecting 16:10 corrects odd Y");
+            for (int i = 0; i < original.Length; i++)
+                Check(i == 13 || i == 14 || original[i] == updated[i],
+                    "16:10 changes only selected stage Y bytes at " + i);
+
             Check(Reader.TryPrepareRazerDpiStage(response, 2, 800, 800, 0,
                 out original, out updated, out targetY) && targetY == 800, "normal mode links Y to X");
             Check(!Reader.TryPrepareRazerDpiStage(response, 2, 801, 800, 1,
@@ -318,6 +391,8 @@ namespace mouseTOOLmrpt
                 out original, out updated, out targetY), "missing stage rejected");
             Check(!Reader.TryPrepareRazerDpiStage(Response(1, 1, 50000, 50000), 1, 50000, 50000, 1,
                 out original, out updated, out targetY), "Y value overflow rejected before write");
+            Check(!Reader.TryPrepareRazerDpiStage(Response(1, 1, 60000, 60000), 1, 60000, 60000, DpiModes.Stretch1610,
+                out original, out updated, out targetY), "Razer oversized 16:10 target rejected");
             Check(!Reader.TryPrepareRazerDpiStage(response, 2, 800, 800, 3,
                 out original, out updated, out targetY), "unknown mode rejected");
 
