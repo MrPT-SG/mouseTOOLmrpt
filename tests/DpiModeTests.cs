@@ -103,9 +103,13 @@ namespace mouseTOOLmrpt
             Check(!Reader.TryDecodeScyroxDpiState(ScyroxDpiReply(1, 2, realDpi),
                 ScyroxXYPacket(1, 1, realXs, realYs), ScyroxIndependentPacket(realSplits), out rejected),
                 "missing active slot must not be invented");
-            Check(!Reader.TryDecodeScyroxDpiState(ScyroxDpiReply(0, 1, realDpi),
-                ScyroxXYPacket(0, 1, realXs, realYs), ScyroxIndependentPacket(splits), out rejected),
-                "do not overwrite an unreported split stage");
+            Reader.ScyroxDpiState partial;
+            Check(Reader.TryDecodeScyroxDpiState(ScyroxDpiReply(0, 1, realDpi),
+                ScyroxXYPacket(0, 1, realXs, realYs), ScyroxIndependentPacket(splits), out partial),
+                "unreported inactive split stage does not block current stage");
+            Check(partial.Independent[1] == 1 && partial.X.Length == 1 &&
+                Reader.ScyroxDpiXYFrame(partial).SequenceEqual(ScyroxXYPacket(0, 1, realXs, realYs)),
+                "unreported stage is excluded from XY write frame");
             var single = ScyroxXYPacket(0, 1, realXs, realYs);
             single[6] ^= 1;
             Check(!Reader.TryDecodeScyroxDpiState(ScyroxDpiReply(0, 1, realDpi),
@@ -185,12 +189,14 @@ namespace mouseTOOLmrpt
         }
 
         // V12 M 25.25：普通表按已读取的 0x0B 数据构造；独立轴和开关按网驱截图模拟。
-        static Reader.ScyroxDpiState V25State(int slot = 1, byte split = 1, int x = 808, int y = 880, int normal = 800)
+        // V12 M 25.25 实机默认样本，第二档生效，第三档未启用但保留独立开关。
+        static Reader.ScyroxDpiState V25State(int slot = 1, byte split = 1, int x = 808, int y = 880, int normal = 800,
+            byte third = 1)
         {
             Reader.ScyroxDpiState state;
             if (!Reader.TryDecodeScyroxDpiState(ScyroxDpiReply(slot, 2, new[] { 808, normal, 1600, 3200, 6400 }),
                 ScyroxXYPacket(slot, 2, new[] { 800, x }, new[] { 871, y }),
-                ScyroxIndependentPacket(new byte[] { 1, split, 0, 0, 0 }), out state))
+                ScyroxIndependentPacket(new byte[] { 1, split, third, 0, 0 }), out state))
                 throw new InvalidOperationException("V12 M simulated DPI stream rejected");
             return state;
         }
@@ -232,10 +238,15 @@ namespace mouseTOOLmrpt
                 Reader.CanWriteDpiMode(d), "battery refresh keeps both independent and normal values");
 
             var noFrames = new byte[0][];
-            var off = ScyroxIndependentPacket(new byte[] { 1, 0, 0, 0, 0 });
-            var on = ScyroxIndependentPacket(new byte[] { 1, 1, 0, 0, 0 });
-            Func<int, int, byte[]> xy = (x, y) => ScyroxXYPacket(1, 5, new[] { 800, x, 1600, 3200, 6400 },
-                new[] { 871, y, 1600, 3200, 6400 });
+            var off = ScyroxIndependentPacket(new byte[] { 1, 0, 1, 0, 0 });
+            var on = ScyroxIndependentPacket(new byte[] { 1, 1, 1, 0, 0 });
+            Func<int, int, byte[]> xy = (x, y) => ScyroxXYPacket(1, 2, new[] { 800, x }, new[] { 871, y });
+            Check(second.X.Length == 2 && second.Y.Length == 2 && second.Normal.Length == 5 &&
+                Reader.ScyroxDpiIndependentFrame(second).SequenceEqual(on) && Reader.ScyroxDpiXYFrame(second).SequenceEqual(xy(808, 880)),
+                "V12 M keeps five flags but never invents an inactive split value");
+            CheckScyroxWrite("legacy full XY frame when inactive flags are clear", d, DpiModes.Stretch43,
+                V25State(third: 0), true, new[] { ScyroxXYPacket(1, 5, new[] { 800, 808, 1600, 3200, 6400 },
+                    new[] { 871, 1076, 1600, 3200, 6400 }) }, V25State(y: 1076, third: 0));
             CheckScyroxWrite("already compensated", d, DpiModes.SuperLowY, second, true, noFrames);
             CheckScyroxWrite("4:3 keeps independent X", d, DpiModes.Stretch43, second, true,
                 new[] { xy(808, 1076) }, second, V25State(y: 1076));
@@ -262,6 +273,8 @@ namespace mouseTOOLmrpt
             CheckScyroxWrite("saved axes already match", d, DpiModes.SuperLowY, staged, true, new[] { on }, enabled);
             CheckScyroxWrite("no switch after failed XY verification", d, DpiModes.SuperLowY, normal, false,
                 new[] { change }, normal);
+            CheckScyroxWrite("no switch if another stage changes", d, DpiModes.SuperLowY, normal, false,
+                new[] { change }, V25State(split: 0, x: 800, y: 871, third: 0));
             CheckScyroxWrite("no rollback after disconnect", d, DpiModes.SuperLowY, normal, false,
                 new[] { change, on }, staged, null);
             CheckScyroxWrite("no rollback after slot change", d, DpiModes.SuperLowY, normal, false,
@@ -281,6 +294,8 @@ namespace mouseTOOLmrpt
                 "truncated switch table cannot supply the other stages");
             Check(!Reader.TryDecodeScyroxDpiState(dpi, xy(808, 880), ScyroxIndependentPacket(new byte[] { 1, 2, 0, 0, 0 }), out rejected),
                 "invalid split flag");
+            Check(!Reader.TryDecodeScyroxDpiState(dpi, xy(808, 880), ScyroxIndependentPacket(new byte[] { 1, 1, 1, 2, 0 }), out rejected),
+                "invalid split flag beyond reported XY table");
             on[5] ^= 1;
             Check(!Reader.TryDecodeScyroxDpiState(dpi, xy(808, 880), on, out rejected), "corrupt switch table");
             d.DpiIndependent = -1;

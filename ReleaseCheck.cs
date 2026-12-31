@@ -20,7 +20,7 @@ namespace mouseTOOLmrpt
     // 只在用户点击时请求公开的正式版信息。浏览器只打开项目自己的发布页。
     internal static class ReleaseCheck
     {
-        internal const string Current = "2026.12.31.1";
+        internal const string Current = "2026.12.31.2";
 #if BETA_BUILD
         const string BetaNumber = "3";
         internal const string BuildLabel = Current + "-beta." + BetaNumber;

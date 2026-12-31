@@ -2544,30 +2544,30 @@ namespace mouseTOOLmrpt
             // 0x0B 的 [5] 是当前启用挡位数；配置容量固定为 5，只有出现第 6 档时才扩到 6。
             int slots = (activeCount == 6 || xy[3] == 6) ? 6 : 5;
             int xyCount = xy[3];
-            // 仅可补齐未启用的挡位。当前挡位的 X/Y 必须来自设备本次实际应答。
+            // 所有启用档位的 X/Y 都必须来自本次应答，独立开关表仍需覆盖完整容量。
             if (xyCount < activeCount || xyCount > slots || xy[4] != slot || independent[3] != slots) return false;
+            // V12 M 25.25 允许未启用档保留独立开关。缺少该档 X/Y 时只回写设备
+            // 实际返回的轴表，避免用普通 DPI 覆盖未知值。其余配置沿用原有整表格式。
+            int pairs = slots;
+            for (int i = xyCount; i < slots; i++)
+                if (independent[4 + i] == 1) { pairs = xyCount; break; }
             var result = new ScyroxDpiState { Slots = slots, ActiveCount = activeCount, Slot = slot,
-                Normal = new int[slots], X = new int[slots], Y = new int[slots], Independent = new byte[slots] };
+                Normal = new int[slots], X = new int[pairs], Y = new int[pairs], Independent = new byte[slots] };
             for (int i = 0; i < slots; i++)
             {
                 int dpiValue = dpi[6 + i * 2] | (dpi[7 + i * 2] << 8);
-                if (dpiValue < 100 || dpiValue > 50000) return false;
+                if (dpiValue < 100 || dpiValue > 50000 || independent[4 + i] > 1) return false;
                 result.Normal[i] = dpiValue;
-                int x, y;
+                result.Independent[i] = independent[4 + i];
+                if (i >= pairs) continue;
+                int x = dpiValue, y = dpiValue;
                 if (i < xyCount)
                 {
                     x = xy[5 + i * 4] | (xy[6 + i * 4] << 8);
                     y = xy[7 + i * 4] | (xy[8 + i * 4] << 8);
+                    if (x < 100 || x > 50000 || y < 100 || y > 50000) return false;
                 }
-                else
-                {
-                    // 未启用的挡位不在 0x23 流里回传，按官方驱动做法用 DPI 表补齐，写回时保持其余档位不变。
-                    x = y = dpiValue;
-                }
-                byte split = independent[4 + i];
-                if (i >= xyCount && split != 0) return false; // 不用推测的 Y 覆盖已保存的独立挡位
-                if (x < 100 || x > 50000 || y < 100 || y > 50000 || split > 1) return false;
-                result.X[i] = x; result.Y[i] = y; result.Independent[i] = split;
+                result.X[i] = x; result.Y[i] = y;
             }
             state = result;
             return true;
@@ -2593,7 +2593,8 @@ namespace mouseTOOLmrpt
         {
             updated = null;
             if (original == null || original.Slots < 1 || original.Slots > 6 || original.ActiveCount < 1 ||
-                original.ActiveCount > original.Slots || original.Slot != expectedSlot ||
+                original.X.Length < original.ActiveCount || original.X.Length > original.Slots ||
+                original.Y.Length != original.X.Length || original.Slot != expectedSlot ||
                 expectedSlot < 0 || expectedSlot >= original.ActiveCount || expectedX < 100 || expectedX > 50000 ||
                 expectedY < 100 || expectedY > 50000 || expectedIndependent < 0 || expectedIndependent > 1 ||
                 !DpiModes.IsValid(mode))
@@ -2617,15 +2618,16 @@ namespace mouseTOOLmrpt
 
         internal static byte[] ScyroxDpiXYFrame(ScyroxDpiState state)
         {
-            var data = new byte[1 + state.Slots * 4];
+            int pairs = state.X.Length;
+            var data = new byte[1 + pairs * 4];
             data[0] = (byte)state.Slot;
-            for (int i = 0; i < state.Slots; i++)
+            for (int i = 0; i < pairs; i++)
             {
                 int at = 1 + i * 4;
                 data[at] = (byte)state.X[i]; data[at + 1] = (byte)(state.X[i] >> 8);
                 data[at + 2] = (byte)state.Y[i]; data[at + 3] = (byte)(state.Y[i] >> 8);
             }
-            return ScyroxFrame(0x23, state.Slots, data);
+            return ScyroxFrame(0x23, pairs, data);
         }
 
         internal static byte[] ScyroxDpiIndependentFrame(ScyroxDpiState state)
@@ -2637,10 +2639,8 @@ namespace mouseTOOLmrpt
 
         static bool ScyroxDpiXYEqual(ScyroxDpiState a, ScyroxDpiState b)
         {
-            if (a == null || b == null || a.Slots != b.Slots || a.ActiveCount != b.ActiveCount || a.Slot != b.Slot) return false;
-            for (int i = 0; i < a.Slots; i++)
-                if (a.Normal[i] != b.Normal[i] || a.X[i] != b.X[i] || a.Y[i] != b.Y[i]) return false;
-            return true;
+            return a != null && b != null && a.Slots == b.Slots && a.ActiveCount == b.ActiveCount &&
+                a.Slot == b.Slot && a.Normal.SequenceEqual(b.Normal) && a.X.SequenceEqual(b.X) && a.Y.SequenceEqual(b.Y);
         }
 
         internal static bool ScyroxDpiStateEqual(ScyroxDpiState a, ScyroxDpiState b)

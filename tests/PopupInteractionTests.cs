@@ -241,6 +241,42 @@ namespace mouseTOOLmrpt
             var copy = Device("ATK"); copy.Path = "replacement-interface";
             Check(feedback.Get(copy).Status == SettingFeedback.State.Pending, "Feedback survives interface changes");
         }
+        // 直接重放 V12 M 25.25 的三个 DPI 回包，保留原校验字节。
+        static byte[] V12Report(byte sum, params byte[] prefix)
+        {
+            var report = new byte[64];
+            Array.Copy(prefix, report, prefix.Length);
+            report[63] = sum;
+            return report;
+        }
+        static void ScyroxDpiMenu(float scale)
+        {
+            Ui.Scale = scale;
+            var dpi = V12Report(0x4F, 8, 0x0B, 0, 0, 1, 2, 0x28, 3, 0x20, 3, 0x40, 6, 0x80, 0x0C, 0, 0x19);
+            var xy = V12Report(0x59, 8, 0x23, 0, 2, 1, 0x20, 3, 0x67, 3, 0x28, 3, 0x70, 3);
+            var flags = V12Report(0x35, 8, 0x25, 0, 5, 1, 1, 1, 0, 0);
+            Reader.ScyroxDpiState state;
+            Check(Reader.TryDecodeScyroxDpiState(dpi, xy, flags, out state), "V12 M captured DPI reports");
+            var device = Device("Scyrox");
+            state.ApplyTo(device);
+            Check(device.Slot == 2 && device.Dpi == 808 && device.DpiY == 880 &&
+                device.ScyroxNormalDpi == 800 && device.DpiIndependent == 1, "V12 M effective axes");
+            using (var form = new PopupForm(false))
+            {
+                int writes = 0;
+                form.DpiModePickAction = (d, mode) => writes++;
+                form.Devices.Add(device); form.Relayout(); Repaint(form);
+                var hit = Meta(form, device, 8);
+                Mouse(form, "OnMouseMove", hit);
+                Check(form.Cursor == Cursors.Hand, "V12 M DPI is clickable");
+                Mouse(form, "OnMouseClick", hit); Repaint(form);
+                Check(Field<int>(form, "pickKind") == 8 && Field<string>(form, "pickPath") == device.Path &&
+                    Field<List<int>>(form, "optVals").SequenceEqual(new[] { DpiModes.Normal, DpiModes.Stretch43,
+                        DpiModes.Stretch1610, DpiModes.SuperLowY, DpiModes.ConfigureGain }), "V12 M opens DPI options");
+                Mouse(form, "OnMouseClick", Meta(form, device, 8));
+                Check(Field<int>(form, "pickKind") == 0 && writes == 0, "V12 M open and close without writing");
+            }
+        }
         static void Interactions(float scale, string images)
         {
             Ui.Scale = scale;
@@ -462,6 +498,7 @@ namespace mouseTOOLmrpt
                 {
                     AvatarCaching(scale);
                     Motion(scale);
+                    ScyroxDpiMenu(scale);
                     Interactions(scale, scale == 1.5f ? images : null);
                     if (args.Length == 1 && args[0] == "--live")
                     {
