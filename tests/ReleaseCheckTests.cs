@@ -51,6 +51,13 @@ namespace mouseTOOLmrpt
         public static void Main()
         {
             Expect(ReleaseCheck.ParseVersion(ReleaseCheck.Current) == typeof(ReleaseCheck).Assembly.GetName().Version, "version stamp");
+#if UI_PREVIEW || BETA_BUILD
+            Expect(ReleaseCheck.IsPreview && ReleaseCheck.BuildLabel != ReleaseCheck.Current &&
+                ReleaseCheck.PreviewTitle.Length > 0, "preview build label");
+#else
+            Expect(!ReleaseCheck.IsPreview && ReleaseCheck.BuildLabel == ReleaseCheck.Current &&
+                ReleaseCheck.PreviewTitle.Length == 0, "release build label");
+#endif
             Expect(ReleaseCheck.ParseVersion("v2026.1.3") == ReleaseCheck.ParseVersion("2026.1.3.0"), "normalize");
             Expect(ReleaseCheck.ParseVersion("v2026.12.1.10") > ReleaseCheck.ParseVersion("V2026.12.1.9"), "numeric revision");
             Expect(ReleaseCheck.ParseVersion("2027.1.1") > ReleaseCheck.ParseVersion("2026.12.31"), "year");

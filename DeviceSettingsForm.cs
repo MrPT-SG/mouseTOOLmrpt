@@ -49,7 +49,7 @@ namespace mouseTOOLmrpt
             transfer = doTransfer;
             draft = profiles.Copy();
             draft.Bind(devices);
-            Text = "mouseTOOLmrpt 设置";
+            Text = "mouseTOOLmrpt 设置" + (ReleaseCheck.IsPreview ? "（" + ReleaseCheck.PreviewTitle + "）" : "");
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = MinimizeBox = false;
@@ -88,7 +88,7 @@ namespace mouseTOOLmrpt
             ButtonAt(checkUpdate,"检查更新",376,371,92);
             checkUpdate.Click += async (s,e) => await CheckForUpdates();
             Line(419);
-            LabelAt(status, "配置包包含刷新偏好、型号、DPI 标记、头像和电量历史。", 20, 431, 448, 40, Muted);
+            LabelAt(status, "配置包包含刷新偏好、型号、Y 增益、DPI 标记、头像和电量历史。", 20, 431, 448, 40, Muted);
             ButtonAt(export,"导出配置",20,475,92);
             ButtonAt(import,"导入配置",120,475,92);
             ButtonAt(cancel,"取消",294,475,78);
@@ -296,7 +296,7 @@ namespace mouseTOOLmrpt
                 path=dlg.FileName;
             }
             if (importing && MessageBox.Show(this,
-                "将替换本机头像、型号、DPI 标记、刷新设置及全部电量历史，未保存的修改会丢失。包内缺失的项目恢复默认。\r\n\r\n导入前自动备份当前配置。只导入可信来源的文件，继续吗？",
+                "将替换本机头像、型号、Y 增益、DPI 标记、刷新设置及全部电量历史，未保存的修改会丢失。包内缺失的项目恢复默认。\r\n\r\n导入前自动备份当前配置。只导入可信来源的文件，继续吗？",
                 "导入配置", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
             transferring=true;
             Enabled=false;
@@ -312,6 +312,83 @@ namespace mouseTOOLmrpt
             catch (Exception ex) { status.Text="操作未完成"; Error(ex.Message); }
             finally { Enabled=true; transferring=false; }
             if (importing && done) Close();
+        }
+    }
+
+    // DPI 模式菜单中的独立全局 Y 增益设置。
+    sealed class DpiGainForm : Form
+    {
+        readonly NumericUpDown gain = new NumericUpDown();
+        readonly Button save = new Button(), cancel = new Button();
+        static readonly Color Ink = Color.FromArgb(238, 238, 238), Muted = Color.FromArgb(176, 176, 176),
+            Accent = Color.FromArgb(246, 178, 64), Surface = Color.FromArgb(34, 34, 34);
+
+        public DpiGainForm()
+        {
+            Text = "Y 轴 DPI 增益" + (ReleaseCheck.IsPreview ? "（" + ReleaseCheck.PreviewTitle + "）" : "");
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            ShowInTaskbar = false;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96, 96);
+            ClientSize = new Size(400, 184);
+            BackColor = Surface;
+            ForeColor = Ink;
+            Font = new Font("Microsoft YaHei UI", 9f);
+
+            var title = new Label { Text = "超低敏 Y 补偿增益", ForeColor = Ink, Location = new Point(22, 20),
+                Size = new Size(190, 25), TextAlign = ContentAlignment.MiddleLeft };
+            Controls.Add(title);
+            gain.DecimalPlaces = 2;
+            gain.Minimum = DpiGainProfile.MinimumPercent;
+            gain.Maximum = DpiGainProfile.MaximumPercent;
+            gain.Increment = 0.01m;
+            gain.Value = DpiGainProfile.Percent;
+            gain.TextAlign = HorizontalAlignment.Right;
+            gain.Location = new Point(218, 21);
+            gain.Size = new Size(112, 25);
+            Controls.Add(gain);
+            var unit = new Label { Text = "%", ForeColor = Ink, Location = new Point(338, 21),
+                Size = new Size(30, 25), TextAlign = ContentAlignment.MiddleLeft };
+            Controls.Add(unit);
+            var help = new Label { Text = "Y DPI = X DPI × (1 + 增益)，六舍七入，允许奇数。\r\n范围 0.00%–100.00%，精度 0.01%。\r\n保存后，重新选择「超低敏 Y 补偿」即可应用。",
+                ForeColor = Muted, Location = new Point(22, 55), Size = new Size(356, 65), TextAlign = ContentAlignment.MiddleLeft };
+            Controls.Add(help);
+
+            cancel.Text = "取消";
+            cancel.Location = new Point(197, 130);
+            cancel.Size = new Size(78, 30);
+            cancel.FlatStyle = FlatStyle.Flat;
+            cancel.ForeColor = Ink;
+            Controls.Add(cancel);
+            cancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
+
+            save.Text = "保存";
+            save.Location = new Point(286, 130);
+            save.Size = new Size(82, 30);
+            save.FlatStyle = FlatStyle.Flat;
+            save.FlatAppearance.BorderSize = 0;
+            save.BackColor = Accent;
+            save.ForeColor = Color.FromArgb(30, 30, 30);
+            Controls.Add(save);
+            save.Click += (s, e) =>
+            {
+                try
+                {
+                    DpiGainProfile.Save(gain.Value);
+                    DialogResult = DialogResult.OK;
+                    Close();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, "Y 增益未保存。\r\n" + ex.Message, "mouseTOOLmrpt",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+            AcceptButton = save;
+            CancelButton = cancel;
         }
     }
 }

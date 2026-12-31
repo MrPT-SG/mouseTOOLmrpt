@@ -14,7 +14,7 @@ namespace mouseTOOLmrpt
     internal static class PortableConfig
     {
         // 仅替换这五个文件。头像以内容命名，先部署图片、最后提交映射。
-        static readonly string[] Files = { "models.ini", "dpi-stages.ini", "refresh.ini", "battery-history.txt", "avatar.ini" };
+        static readonly string[] Files = { "models.ini", "dpi-stages.ini", "dpi-gain.ini", "refresh.ini", "battery-history.txt", "avatar.ini" };
         // 保留旧版 ZIP 标识，确保已导出的配置仍可导入。
         const string Manifest = "MouseBattery-v1.txt";
         const int MB = 1024 * 1024, TotalLimit = 64 * MB, MaxImages = 64;
@@ -253,7 +253,16 @@ namespace mouseTOOLmrpt
                 throw new InvalidDataException("不是有效的 mouseTOOLmrpt 配置包，或文件已损坏。");
             files.Remove(Manifest);
             foreach (string name in Files)
-                if (files.ContainsKey(name)) Text(files[name]);
+                if (files.ContainsKey(name))
+                {
+                    string text = Text(files[name]);
+                    if (name == "dpi-gain.ini")
+                    {
+                        decimal percent;
+                        if (!DpiGainProfile.TryParse(text, out percent))
+                            throw new InvalidDataException("配置包中的 Y 轴增益无效。");
+                    }
+                }
             byte[] cfg;
             bool hasAvatar = files.TryGetValue("avatar.ini", out cfg);
             byte[] clean = Avatars(cfg ?? new byte[0], files, null);

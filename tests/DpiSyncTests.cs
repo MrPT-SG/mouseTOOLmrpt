@@ -74,7 +74,27 @@ namespace mouseTOOLmrpt
                     result.Dpi == 800, "target A9, axis " + axis);
                 Check(SensMatch.Analyze(target.Points, reference.Points, 700, 1700, 800, axis, out result) == SensMatch.Fail.None &&
                     result.Dpi == 812, "reference A9, axis " + axis);
+                Check(SensMatch.DirectionConsistency(reference.Points, 700, axis) > 0.99,
+                    "straight path direction, axis " + axis);
             }
+            SensMatch.Result sequential;
+            Check(SensMatch.AnalyzeSequential(800, 1600, 1600, out sequential) == SensMatch.Fail.None &&
+                sequential.Dpi == 800 && sequential.Sequential && Math.Abs(sequential.Scale - 0.5) < 0.0001,
+                "sequential calibration lowers target DPI when its counts are higher");
+            Check(SensMatch.AnalyzeSequential(1600, 800, 800, out sequential) == SensMatch.Fail.None &&
+                sequential.Dpi == 1600, "sequential calibration raises target DPI when reference counts are higher");
+            Check(SensMatch.AnalyzeSequential(399, 1600, 1600, out sequential) == SensMatch.Fail.InsufficientPackets,
+                "sequential calibration rejects short paths");
+            Check(SensMatch.AnalyzeSequential(800, 1600, 50000, out sequential) == SensMatch.Fail.InvalidInput,
+                "sequential calibration rejects out-of-range DPI");
+            var backtrack = new List<RawMice.Point> {
+                new RawMice.Point { T = 1, X = 0, Y = 0 },
+                new RawMice.Point { T = 2, X = 100, Y = 0 },
+                new RawMice.Point { T = 3, X = 20, Y = 0 },
+                new RawMice.Point { T = 4, X = 100, Y = 0 }
+            };
+            Check(SensMatch.DirectionConsistency(backtrack, 1, 1) < 0.40,
+                "sequential calibration flags repeated backtracking");
             var other = Device("373b:1278", "01", "secondCmd", "atk:01361e");
             list.Add(other);
             inputs.Add(Mouse("373b:1278", "00", "secondRaw"));

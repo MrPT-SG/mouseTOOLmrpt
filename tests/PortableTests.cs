@@ -41,6 +41,7 @@ namespace mouseTOOLmrpt
             string dst = Directory.CreateDirectory(Path.Combine(root, "dst")).FullName;
             string zip = Path.Combine(root, "bundle.zip"), empty = Path.Combine(root, "empty.zip");
             string oldIni = Path.Combine(dst, "avatar.ini"), history = Path.Combine(dst, "battery-history.txt");
+            string gain = Path.Combine(dst, "dpi-gain.ini");
             string cache = Path.Combine(dst, "atk-models.ini"), models = Path.Combine(dst, "models.ini");
             string photo = Path.Combine(root, "identical.png");
             PortableConfig.ExportFrom(dst, empty);
@@ -51,6 +52,7 @@ namespace mouseTOOLmrpt
                               "\ndefault=identical.png\nsize=42\nv12l=#123456\n");
             File.WriteAllText(Path.Combine(src, "models.ini"), "[atk:01361e]\nname=测试鼠标\n");
             File.WriteAllText(Path.Combine(src, "refresh.ini"), "period=120");
+            File.WriteAllText(Path.Combine(src, "dpi-gain.ini"), "gain=8.88\n");
             File.WriteAllText(Path.Combine(src, "battery-history.txt"), "sample|1000|0\t\t639000000000000000\t82\t0\t800\t1000\n");
             File.WriteAllText(Path.Combine(src, "atk-models.ini"), "do not export");
             File.WriteAllText(Path.Combine(src, "mouseTOOLmrpt.exe"), "placeholder");
@@ -62,9 +64,11 @@ namespace mouseTOOLmrpt
             using (var file = File.OpenRead(zip))
             using (var z = new ZipArchive(file, ZipArchiveMode.Read))
             {
-                Check(z.Entries.Count == 7, "Only selected files and two images");
+                Check(z.Entries.Count == 8, "Only selected files and two images");
                 Check(z.Entries.Count(e => e.Name.EndsWith(".png")) == 2, "Images deduplicated");
                 Check(z.GetEntry("mouseTOOLmrpt.exe") == null && z.GetEntry("atk-models.ini") == null, "No programs or cache");
+                using (var r = new StreamReader(z.GetEntry("dpi-gain.ini").Open()))
+                    Check(r.ReadToEnd().Trim() == "gain=8.88", "Y DPI gain exported");
                 using (var r = new StreamReader(z.GetEntry("avatar.ini").Open()))
                     Check(!r.ReadToEnd().Contains(root), "No local avatar paths");
             }
@@ -72,13 +76,16 @@ namespace mouseTOOLmrpt
             File.WriteAllText(models, "name=original");
             File.WriteAllText(oldIni, "default=#CEDDEE\n");
             File.WriteAllText(Path.Combine(dst, "dpi-stages.ini"), "[old]\nsplit=1");
+            File.WriteAllText(gain, "gain=4.25\n");
             File.WriteAllText(history, "old history");
             using (File.Open(history, FileMode.Open, FileAccess.Read, FileShare.Read))
                 Reject(() => PortableConfig.ImportInto(dst, zip), "Locked history");
-            Check(File.ReadAllText(models) == "name=original" && File.Exists(Path.Combine(dst, "dpi-stages.ini")), "Replaced and removed files restored");
+            Check(File.ReadAllText(models) == "name=original" && File.Exists(Path.Combine(dst, "dpi-stages.ini")) &&
+                File.ReadAllText(gain).Contains("4.25"), "Replaced and removed files restored");
             Check(!File.Exists(Path.Combine(dst, "refresh.ini")) && Directory.GetFiles(dst, "*.png").Length == 0, "New files rolled back");
             string backup = PortableConfig.ImportInto(dst, zip);
             Check(File.Exists(backup) && File.ReadAllText(history).StartsWith("sample|1000|0"), "History replaced and backed up");
+            Check(File.ReadAllText(gain).Contains("8.88"), "Y DPI gain imported");
             Check(File.ReadAllText(cache) == "keep" && !File.Exists(Path.Combine(dst, "dpi-stages.ini")), "Optional file removed, cache retained");
             Check(File.ReadAllText(models).Contains("测试鼠标") && File.ReadAllText(Path.Combine(dst, "refresh.ini")) == "period=120", "Settings restored");
             string[] lines = File.ReadAllLines(oldIni);
@@ -100,7 +107,8 @@ namespace mouseTOOLmrpt
                 Check(renamed != oldName && prior.GetPixel(1, 2).ToArgb() == Color.Green.ToArgb() &&
                       fresh.GetPixel(1, 2).ToArgb() == Color.Blue.ToArgb(), "Edited image retained, references remapped");
             PortableConfig.ImportInto(dst, backup);
-            Check(File.ReadAllText(history) == "old history" && File.ReadAllText(oldIni).Contains("#CEDDEE"), "Backup can be imported");
+            Check(File.ReadAllText(history) == "old history" && File.ReadAllText(oldIni).Contains("#CEDDEE") &&
+                File.ReadAllText(gain).Contains("4.25"), "Backup can be imported");
             foreach (string entry in new[] { "../outside", "C:/other", "data/img.png", "mouseTOOLmrpt.exe", "atk-models.ini", "models.ini" })
             {
                 string bad = Path.Combine(root, Guid.NewGuid().ToString("N") + ".zip");

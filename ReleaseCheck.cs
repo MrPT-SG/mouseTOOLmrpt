@@ -13,13 +13,27 @@ using System.Threading.Tasks;
 [assembly: AssemblyProduct("mouseTOOLmrpt")]
 [assembly: AssemblyVersion(mouseTOOLmrpt.ReleaseCheck.Current)]
 [assembly: AssemblyFileVersion(mouseTOOLmrpt.ReleaseCheck.Current)]
+[assembly: AssemblyInformationalVersion(mouseTOOLmrpt.ReleaseCheck.BuildLabel)]
 
 namespace mouseTOOLmrpt
 {
     // 只在用户点击时请求公开的正式版信息。浏览器只打开项目自己的发布页。
     internal static class ReleaseCheck
     {
-        internal const string Current = "2026.12.17.2";
+        internal const string Current = "2026.12.31.1";
+#if BETA_BUILD
+        const string BetaNumber = "3";
+        internal const string BuildLabel = Current + "-beta." + BetaNumber;
+        internal const string PreviewTitle = "Beta " + BetaNumber;
+#elif UI_PREVIEW
+        const string PreviewNumber = "3";
+        internal const string BuildLabel = Current + "-ui-preview." + PreviewNumber;
+        internal const string PreviewTitle = "交互测试 " + PreviewNumber;
+#else
+        internal const string BuildLabel = Current;
+        internal const string PreviewTitle = "";
+#endif
+        internal static bool IsPreview { get { return BuildLabel != Current; } }
         internal const string Repository = "MrPT-SG/mouseTOOLmrpt";
         internal const string DownloadPage = "https://github.com/" + Repository + "/releases/latest";
         const string Endpoint = "https://api.github.com/repos/" + Repository + "/releases/latest";

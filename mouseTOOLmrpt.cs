@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -391,6 +392,7 @@ namespace mouseTOOLmrpt
         public DeviceInfo Copy() { return (DeviceInfo)MemberwiseClone(); }
         public int Dpi;                 // 当前 X 轴 DPI（0=未知）
         public int DpiY;                // 当前 Y 轴 DPI（0=未知；与 Dpi 不同表示非等比挡位）
+        public int ScyroxNormalDpi;     // 0x0B 当前档的普通 DPI，可能与独立 X 不同
         public int DpiIndependent = -1; // Scyrox 当前挡位 X/Y 独立开关（-1=未读到）
         public int Slot;                // 当前挡位号（从 1 起，0=未确认）
         public int Level;
@@ -652,16 +654,121 @@ namespace mouseTOOLmrpt
         }
     }
 
+    // 全局 Y 轴增益，保存在 exe 同目录，随配置包迁移。
+    static class DpiGainProfile
+    {
+        public const decimal DefaultPercent = 8.91m;
+        public const decimal MinimumPercent = 0m;
+        public const decimal MaximumPercent = 100m;
+        static readonly object Lock = new object();
+        static decimal value = DefaultPercent;
+        static DateTime stamp = DateTime.MinValue;
+
+        public static string FilePath
+        {
+            get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "dpi-gain.ini"); }
+        }
+
+        public static decimal Percent
+        {
+            get
+            {
+                string path = FilePath;
+                DateTime current;
+                try { current = File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue; }
+                catch { current = DateTime.MinValue; }
+                lock (Lock)
+                {
+                    if (current != stamp)
+                    {
+                        stamp = current;
+                        value = LoadFrom(path);
+                    }
+                    return value;
+                }
+            }
+        }
+
+        public static void Invalidate()
+        {
+            lock (Lock) stamp = DateTime.MaxValue;
+        }
+
+        internal static bool TryParse(string text, out decimal percent)
+        {
+            percent = DefaultPercent;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            foreach (string raw in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0 || !line.Substring(0, eq).Trim().Equals("gain", StringComparison.OrdinalIgnoreCase)) continue;
+                decimal parsed;
+                if (!decimal.TryParse(line.Substring(eq + 1).Trim(), NumberStyles.AllowDecimalPoint,
+                    CultureInfo.InvariantCulture, out parsed) || !IsValid(parsed)) return false;
+                percent = parsed;
+                return true;
+            }
+            return false;
+        }
+
+        static bool IsValid(decimal percent)
+        {
+            return percent >= MinimumPercent && percent <= MaximumPercent && decimal.Round(percent, 2) == percent;
+        }
+
+        internal static decimal LoadFrom(string path)
+        {
+            try
+            {
+                decimal parsed;
+                return File.Exists(path) && TryParse(File.ReadAllText(path), out parsed) ? parsed : DefaultPercent;
+            }
+            catch { return DefaultPercent; }
+        }
+
+        internal static void SaveTo(string path, decimal percent)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !IsValid(percent))
+                throw new ArgumentOutOfRangeException("percent", "Y 轴增益必须为 0.00% 到 100.00%，并精确到小数点后两位。");
+            string full = Path.GetFullPath(path), dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            Directory.CreateDirectory(dir);
+            string temp = full + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, "gain=" + percent.ToString("0.00", CultureInfo.InvariantCulture) + "\r\n",
+                    new UTF8Encoding(false));
+                if (File.Exists(full)) File.Replace(temp, full, null);
+                else File.Move(temp, full);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+
+        public static void Save(decimal percent)
+        {
+            string path = FilePath;
+            SaveTo(path, percent);
+            lock (Lock)
+            {
+                value = percent;
+                try { stamp = File.GetLastWriteTimeUtc(path); } catch { stamp = DateTime.MinValue; }
+            }
+        }
+    }
+
     // 以 16:9 屏幕为基准，菜单预览、写入和回读识别使用同一套 DPI 换算。
     static class DpiModes
     {
         public const int Normal = 0;
         public const int Stretch43 = 1;
         public const int Stretch1610 = 2;
+        public const int SuperLowY = 3;
+        public const int ConfigureGain = 99;
 
         public static bool IsValid(int mode)
         {
-            return mode == Normal || mode == Stretch43 || mode == Stretch1610;
+            return mode == Normal || mode == Stretch43 || mode == Stretch1610 || mode == SuperLowY;
         }
 
         // 两种拉伸都先以正整数除法向下取整，奇数再减一。正常模式保留 X 原值。
@@ -669,18 +776,41 @@ namespace mouseTOOLmrpt
         public static int CsY(int x) { return FloorEven(x * 13333L / 10000); }
         public static int WideY(int x) { return FloorEven(x * 10L / 9); }
 
+        // 仅超低敏 Y 补偿采用六舍七入，允许奇数 DPI。
+        public static int CompensatedY(int x, decimal gainPercent)
+        {
+            if (x <= 0 || gainPercent < DpiGainProfile.MinimumPercent || gainPercent > DpiGainProfile.MaximumPercent ||
+                decimal.Round(gainPercent, 2) != gainPercent) return 0;
+            decimal y = x * (100m + gainPercent) / 100m;
+            decimal whole = decimal.Floor(y);
+            if (y - whole >= 0.7m) whole++;
+            return whole <= int.MaxValue ? (int)whole : 0;
+        }
+
         public static int YForMode(int x, int mode)
+        {
+            return YForMode(x, mode, DpiGainProfile.Percent);
+        }
+
+        internal static int YForMode(int x, int mode, decimal gainPercent)
         {
             if (mode == Normal) return x;
             if (mode == Stretch43) return CsY(x);
             if (mode == Stretch1610) return WideY(x);
+            if (mode == SuperLowY) return CompensatedY(x, gainPercent);
             return 0;
         }
 
         public static byte IndependentForMode(int mode) { return (byte)(mode == Normal ? 0 : 1); }
 
+        public static int XForMode(DeviceInfo d, int mode)
+        {
+            return d.Kind == "Scyrox" && mode == Normal ? d.ScyroxNormalDpi : d.Dpi;
+        }
+
         public static void ApplyConfirmed(DeviceInfo d, int mode)
         {
+            d.Dpi = XForMode(d, mode);
             d.DpiY = YForMode(d.Dpi, mode);
             if (d.Kind == "Scyrox") d.DpiIndependent = IndependentForMode(mode);
         }
@@ -689,14 +819,17 @@ namespace mouseTOOLmrpt
         {
             if (mode == Stretch43) return "4:3 拉伸";
             if (mode == Stretch1610) return "16:10 拉伸";
+            if (mode == SuperLowY) return "超低敏 Y 补偿";
             return "正常 DPI";
         }
 
-        // 当前快照的拉伸比例：0=联动/其它，1=4:3，2=16:10（独立挡位不参与识别）
+        // 按实际 X/Y 识别拉伸或超低敏补偿，独立挡位不参与识别。
         public static int RatioMode(DeviceInfo d)
         {
             if (d == null || d.Dpi <= 0 || d.DpiY <= 0 || d.DpiY == d.Dpi) return 0;
             if (d.Slot >= 1 && DpiProfile.IsSplit(DpiProfile.Get(d.Name), d.Slot)) return 0;
+            int compensated = CompensatedY(d.Dpi, DpiGainProfile.Percent);
+            if (compensated > d.Dpi && d.DpiY == compensated) return SuperLowY;
             if (d.DpiY == CsY(d.Dpi)) return Stretch43;
             if (d.DpiY == WideY(d.Dpi)) return Stretch1610;
             return 0;
@@ -976,6 +1109,8 @@ namespace mouseTOOLmrpt
         {
             public double Scale, RotationDeg, Residual, Spread, Lag, Overlap;
             public int Dpi, PacketsRef, PacketsTgt;
+            public bool Sequential;
+            public double ReferencePath, TargetPath;
         }
 
         struct Pair { public double AX, AY, BX, BY; }
@@ -999,6 +1134,59 @@ namespace mouseTOOLmrpt
                 lx = pts[i].X; ly = pts[i].Y; has = true;
             }
             return sum;
+        }
+
+        // 单手先后测量时，检查路径是否大致沿同一方向，减少来回修正带来的误差。
+        public static double DirectionConsistency(List<RawMice.Point> pts, double fromT, int axis)
+        {
+            if (pts == null) return 0;
+            double path = 0, firstX = 0, firstY = 0, lastX = 0, lastY = 0, lx = 0, ly = 0;
+            bool has = false;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                RawMice.Point p = pts[i];
+                if (p.T < fromT) continue;
+                if (has)
+                {
+                    double dx = p.X - lx, dy = p.Y - ly;
+                    if (axis == 1) path += Math.Abs(dx);
+                    else if (axis == 2) path += Math.Abs(dy);
+                    else path += Math.Sqrt(dx * dx + dy * dy);
+                }
+                else { has = true; firstX = p.X; firstY = p.Y; }
+                lastX = p.X; lastY = p.Y;
+                lx = p.X; ly = p.Y;
+            }
+            if (path <= Eps || !has) return 0;
+            double dxNet = lastX - firstX, dyNet = lastY - firstY;
+            double net = axis == 1 ? Math.Abs(dxNet)
+                      : axis == 2 ? Math.Abs(dyNet)
+                                  : Math.Sqrt(dxNet * dxNet + dyNet * dyNet);
+            return Math.Min(1.0, net / path);
+        }
+
+        // 先后滑动依赖两次经过相同物理距离，计算方式与同步模式使用相同的 DPI 比例方向。
+        public static Fail AnalyzeSequential(double referencePath, double targetPath, int targetDpi, out Result result)
+        {
+            result = null;
+            if (double.IsNaN(referencePath) || double.IsInfinity(referencePath) ||
+                double.IsNaN(targetPath) || double.IsInfinity(targetPath) ||
+                referencePath <= 0 || targetPath <= 0 || targetDpi < 50 || targetDpi > 42000)
+                return Fail.InvalidInput;
+            if (referencePath < 400 || targetPath < 400) return Fail.InsufficientPackets;
+
+            double scale = referencePath / targetPath;
+            double exact = targetDpi * scale;
+            if (double.IsNaN(exact) || double.IsInfinity(exact) || exact < 50 || exact > 42000)
+                return Fail.InvalidInput;
+            var r = new Result();
+            r.Scale = scale;
+            r.Dpi = (int)Math.Round(exact, MidpointRounding.AwayFromZero);
+            r.Sequential = true;
+            r.ReferencePath = referencePath;
+            r.TargetPath = targetPath;
+            result = r;
+            return Fail.None;
         }
 
         static void Pos(List<RawMice.Point> pts, double t, out double x, out double y)
@@ -1634,13 +1822,14 @@ namespace mouseTOOLmrpt
             if (d.Kind == "Razer")
                 return d.Slot <= 5 && d.FeatLen >= 90 && (string.IsNullOrEmpty(d.WriteCaps) || HasWriteCap(d.WriteCaps, "dpi"));
             if (d.Kind == "Scyrox")
-                return d.Slot <= 6 && (d.DpiIndependent == 0 || d.DpiIndependent == 1) &&
+                return d.Slot <= 6 && d.ScyroxNormalDpi >= 100 && d.ScyroxNormalDpi <= 50000 &&
+                    (d.DpiIndependent == 0 || d.DpiIndependent == 1) &&
                     !string.IsNullOrEmpty(d.WriteCaps) && HasWriteCap(d.WriteCaps, "dpi");
             return d.Kind == "ATK" && d.Slot <= 8 && d.AtkMotionInterface && SupportsAtkMotion(d.HwId) &&
                 !string.IsNullOrEmpty(d.WriteCaps) && HasWriteCap(d.WriteCaps, "dpi");
         }
 
-        // 设置当前 DPI 挡位的 X/Y 模式。仅更新当前挡位的 Y，完整保留其余挡位和配置。
+        // 设置当前 DPI 挡位的 X/Y 模式，保留其余挡位和配置。
         public static bool SetDpiMode(DeviceInfo info, int mode)
         {
             if (!CanWriteDpiMode(info) || !DpiModes.IsValid(mode) || string.IsNullOrEmpty(info.Path)) return false;
@@ -2090,7 +2279,7 @@ namespace mouseTOOLmrpt
             return r;
         }
 
-        // mode：0=正常 XY 联动，1=4:3 拉伸，2=16:10 拉伸。仅修改当前挡位的 Y 字段。
+        // 切换 DPI 模式时仅修改当前挡位的 Y 字段。
         internal static bool TryPrepareRazerDpiStage(byte[] response, int slot, int expectedX, int expectedY,
             int mode, out byte[] original, out byte[] updated, out int targetY)
         {
@@ -2289,29 +2478,39 @@ namespace mouseTOOLmrpt
             if (m.Motion >= 0) info.MotionSync = m.Motion;
         }
 
-        // Scyrox 的 0x0B 返回 X DPI 与当前挡位，0x23 返回完整 X/Y 表，0x25 返回每档独立开关。
+        // 0x0B 的普通 DPI 和 0x23 的独立 X/Y 分开保存。0x25 决定当前档使用哪一组。
         static void ReadScyroxDpi(Hid.Chan c, DeviceInfo info)
         {
             var dpi = c.Scyrox(ScyroxFrame(0x0B), 0x0B, 800);
             if (!ValidScyroxReply(dpi, 0x0B) || dpi[5] < 1 || dpi[5] > 6 || dpi[4] >= dpi[5]) return;
             int idx = dpi[4];
-            int x = dpi[6 + idx * 2] | (dpi[7 + idx * 2] << 8);
-            if (x < 100 || x > 50000) return;
-            info.Dpi = x; info.DpiY = x; info.DpiIndependent = -1;
+            int normal = dpi[6 + idx * 2] | (dpi[7 + idx * 2] << 8);
+            if (normal < 100 || normal > 50000) return;
+            // 配置流不完整时只保留普通值供显示，不能用旧的独立开关写入。
+            info.ScyroxNormalDpi = info.Dpi = info.DpiY = normal;
+            info.DpiIndependent = -1;
             info.Slot = idx + 1;
             ScyroxDpiState state = ReadScyroxDpiState(c, dpi);
-            if (state != null && state.X[idx] == x)
-            {
-                info.DpiIndependent = state.Independent[idx];
-                info.DpiY = state.Independent[idx] == 1 ? state.Y[idx] : x;
-            }
+            if (state != null) state.ApplyTo(info);
         }
 
         internal sealed class ScyroxDpiState
         {
             public int Slots, ActiveCount, Slot; // Slots 是配置容量（5/6）；Slot 使用设备协议的 0 起始索引
-            public int[] X, Y;
+            public int[] Normal, X, Y;
             public byte[] Independent;
+
+            public int CurrentX { get { return Independent[Slot] == 1 ? X[Slot] : Normal[Slot]; } }
+            public int CurrentY { get { return Independent[Slot] == 1 ? Y[Slot] : Normal[Slot]; } }
+
+            public void ApplyTo(DeviceInfo info)
+            {
+                info.Slot = Slot + 1;
+                info.ScyroxNormalDpi = Normal[Slot];
+                info.DpiIndependent = Independent[Slot];
+                info.Dpi = CurrentX;
+                info.DpiY = CurrentY;
+            }
         }
 
         static bool ValidScyroxReply(byte[] reply, byte cmd)
@@ -2346,13 +2545,14 @@ namespace mouseTOOLmrpt
             int slots = (activeCount == 6 || xy[3] == 6) ? 6 : 5;
             int xyCount = xy[3];
             // 仅可补齐未启用的挡位。当前挡位的 X/Y 必须来自设备本次实际应答。
-            if (xyCount < activeCount || xyCount > slots) return false;
+            if (xyCount < activeCount || xyCount > slots || xy[4] != slot || independent[3] != slots) return false;
             var result = new ScyroxDpiState { Slots = slots, ActiveCount = activeCount, Slot = slot,
-                X = new int[slots], Y = new int[slots], Independent = new byte[slots] };
+                Normal = new int[slots], X = new int[slots], Y = new int[slots], Independent = new byte[slots] };
             for (int i = 0; i < slots; i++)
             {
                 int dpiValue = dpi[6 + i * 2] | (dpi[7 + i * 2] << 8);
                 if (dpiValue < 100 || dpiValue > 50000) return false;
+                result.Normal[i] = dpiValue;
                 int x, y;
                 if (i < xyCount)
                 {
@@ -2398,13 +2598,19 @@ namespace mouseTOOLmrpt
                 expectedY < 100 || expectedY > 50000 || expectedIndependent < 0 || expectedIndependent > 1 ||
                 !DpiModes.IsValid(mode))
                 return false;
-            int currentY = original.Independent[expectedSlot] == 1 ? original.Y[expectedSlot] : original.X[expectedSlot];
-            if (original.X[expectedSlot] != expectedX || currentY != expectedY || original.Independent[expectedSlot] != expectedIndependent) return false;
-            int targetY = DpiModes.YForMode(expectedX, mode);
+            if (original.CurrentX != expectedX || original.CurrentY != expectedY ||
+                original.Independent[expectedSlot] != expectedIndependent) return false;
+            int targetY = mode == DpiModes.Normal ? original.Normal[expectedSlot] : DpiModes.YForMode(expectedX, mode);
             if (targetY < 100 || targetY > 50000) return false;
-            updated = new ScyroxDpiState { Slots = original.Slots, ActiveCount = original.ActiveCount, Slot = original.Slot, X = (int[])original.X.Clone(),
-                Y = (int[])original.Y.Clone(), Independent = (byte[])original.Independent.Clone() };
-            updated.Y[expectedSlot] = targetY;
+            updated = new ScyroxDpiState { Slots = original.Slots, ActiveCount = original.ActiveCount, Slot = original.Slot,
+                Normal = original.Normal, X = (int[])original.X.Clone(), Y = (int[])original.Y.Clone(),
+                Independent = (byte[])original.Independent.Clone() };
+            // 关闭独立时只切换开关，保留设备已存的 X/Y。开启时以切换前实际生效的 X 为基准。
+            if (mode != DpiModes.Normal)
+            {
+                updated.X[expectedSlot] = expectedX;
+                updated.Y[expectedSlot] = targetY;
+            }
             updated.Independent[expectedSlot] = DpiModes.IndependentForMode(mode);
             return true;
         }
@@ -2432,7 +2638,8 @@ namespace mouseTOOLmrpt
         static bool ScyroxDpiXYEqual(ScyroxDpiState a, ScyroxDpiState b)
         {
             if (a == null || b == null || a.Slots != b.Slots || a.ActiveCount != b.ActiveCount || a.Slot != b.Slot) return false;
-            for (int i = 0; i < a.Slots; i++) if (a.X[i] != b.X[i] || a.Y[i] != b.Y[i]) return false;
+            for (int i = 0; i < a.Slots; i++)
+                if (a.Normal[i] != b.Normal[i] || a.X[i] != b.X[i] || a.Y[i] != b.Y[i]) return false;
             return true;
         }
 
@@ -2443,19 +2650,45 @@ namespace mouseTOOLmrpt
             return true;
         }
 
-        static void SendScyroxDpiFrame(Hid.Chan c, byte[] frame, byte cmd)
+        // 只在仍读到写前状态或没收到完整回复时重试读取。遇到其他变化立即停止。
+        static ScyroxDpiState SendScyroxDpiFrame(byte[] frame, ScyroxDpiState before,
+            Action<byte[]> send, Func<ScyroxDpiState> readBack)
         {
-            try { c.Scyrox(frame, cmd, 1500); } catch { }
-        }
-
-        static bool RestoreScyroxDpiState(Hid.Chan c, ScyroxDpiState original)
-        {
-            SendScyroxDpiFrame(c, ScyroxDpiXYFrame(original), 0x23);
-            SendScyroxDpiFrame(c, ScyroxDpiIndependentFrame(original), 0x25);
+            send(frame);
+            ScyroxDpiState actual = null;
             for (int i = 0; i < 5; i++)
             {
-                Thread.Sleep(100);
-                if (ScyroxDpiStateEqual(ReadScyroxDpiState(c), original)) return true;
+                actual = readBack();
+                if (actual != null && !ScyroxDpiStateEqual(actual, before)) break;
+            }
+            return actual;
+        }
+
+        internal static bool WriteScyroxDpiMode(DeviceInfo info, int mode, ScyroxDpiState original,
+            Action<byte[]> send, Func<ScyroxDpiState> readBack)
+        {
+            ScyroxDpiState updated;
+            if (!CanWriteDpiMode(info) || info.Kind != "Scyrox" ||
+                !TryPrepareScyroxDpiMode(original, info.Slot - 1, info.Dpi, info.DpiY, info.DpiIndependent, mode, out updated) ||
+                original.Normal[original.Slot] != info.ScyroxNormalDpi) return false;
+
+            var staged = original;
+            bool changeXY = !ScyroxDpiXYEqual(original, updated);
+            if (changeXY)
+            {
+                staged = SendScyroxDpiFrame(ScyroxDpiXYFrame(updated), original, send, readBack);
+                if (!ScyroxDpiXYEqual(staged, updated) || !staged.Independent.SequenceEqual(original.Independent)) return false;
+            }
+            if (ScyroxDpiStateEqual(staged, updated)) return true;
+
+            var actual = SendScyroxDpiFrame(ScyroxDpiIndependentFrame(updated), staged, send, readBack);
+            if (ScyroxDpiStateEqual(actual, updated)) return true;
+            // 只有确认停留在本次写入的中间状态，才撤回第一步。失联、换档或其他值变化时禁止盲写。
+            if (changeXY && ScyroxDpiStateEqual(actual, staged))
+            {
+                var restored = SendScyroxDpiFrame(ScyroxDpiXYFrame(original), staged, send, readBack);
+                if (!ScyroxDpiStateEqual(restored, original))
+                    System.Diagnostics.Debug.WriteLine("Scyrox DPI values rollback was not verified for " + info.Name);
             }
             return false;
         }
@@ -2465,36 +2698,9 @@ namespace mouseTOOLmrpt
             using (var c = new Hid.Chan(info.Path))
             {
                 if (!c.Ok) return false;
-                var original = ReadScyroxDpiState(c);
-                ScyroxDpiState updated;
-                if (!TryPrepareScyroxDpiMode(original, info.Slot - 1, info.Dpi, info.DpiY, info.DpiIndependent, mode, out updated))
-                    return false;
-                if (ScyroxDpiStateEqual(original, updated)) return true;
-
-                if (!ScyroxDpiXYEqual(original, updated))
-                {
-                    SendScyroxDpiFrame(c, ScyroxDpiXYFrame(updated), 0x23);
-                    bool valuesConfirmed = false;
-                    for (int i = 0; i < 5; i++)
-                    {
-                        Thread.Sleep(100);
-                        if (ScyroxDpiXYEqual(ReadScyroxDpiState(c), updated)) { valuesConfirmed = true; break; }
-                    }
-                    if (!valuesConfirmed)
-                    {
-                        if (!RestoreScyroxDpiState(c, original)) System.Diagnostics.Debug.WriteLine("Scyrox DPI values rollback was not verified for " + info.Name);
-                        return false;
-                    }
-                }
-
-                SendScyroxDpiFrame(c, ScyroxDpiIndependentFrame(updated), 0x25);
-                for (int i = 0; i < 5; i++)
-                {
-                    Thread.Sleep(100);
-                    if (ScyroxDpiStateEqual(ReadScyroxDpiState(c), updated)) return true;
-                }
-                if (!RestoreScyroxDpiState(c, original)) System.Diagnostics.Debug.WriteLine("Scyrox DPI mode rollback was not verified for " + info.Name);
-                return false;
+                return WriteScyroxDpiMode(info, mode, ReadScyroxDpiState(c),
+                    frame => { try { c.Scyrox(frame, frame[1], 1500); } catch { } },
+                    () => { Thread.Sleep(100); return ReadScyroxDpiState(c); });
             }
         }
 
@@ -2912,7 +3118,7 @@ namespace mouseTOOLmrpt
             return (baseValue + 1) * 2 == dpi;
         }
 
-        // mode：0=正常 XY 联动，1=4:3 拉伸，2=16:10 拉伸。仅修改当前挡位 Y 与对应倍率位。
+        // 切换 DPI 模式时仅修改当前挡位 Y 与对应倍率位。
         internal static bool TryPrepareAtkDpiStage(byte[] original, int expectedX, int expectedY, int mode,
             out byte[] updated, out int targetY)
         {
@@ -4202,13 +4408,85 @@ namespace mouseTOOLmrpt
         }
     }
 
+    // 仅存于内存，关闭再打开面板仍能看到尚未核对的结果。时钟可替换以便离线测试。
+    sealed class SettingFeedback
+    {
+        internal enum State { Pending, Confirmed, Unconfirmed }
+        internal sealed class Entry
+        {
+            internal State Status;
+            internal long Expires;
+            internal string Text
+            {
+                get { return Status == State.Pending ? "设置中…" : Status == State.Confirmed ? "已更改" : "未确认"; }
+            }
+        }
+        readonly Dictionary<string, Entry> entries = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+        readonly Func<long> now;
+        internal SettingFeedback() : this(() => (long)(System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 /
+            System.Diagnostics.Stopwatch.Frequency)) { }
+        internal SettingFeedback(Func<long> time) { now = time; }
+        static string Key(DeviceInfo d) { return string.IsNullOrEmpty(d.Id) ? d.Path ?? "" : d.Id; }
+        internal void Begin(DeviceInfo d) { entries[Key(d)] = new Entry { Status = State.Pending }; }
+        internal void Complete(DeviceInfo d, bool confirmed)
+        {
+            entries[Key(d)] = new Entry { Status = confirmed ? State.Confirmed : State.Unconfirmed,
+                Expires = confirmed ? now() + 800 : 0 };
+        }
+        internal Entry Get(DeviceInfo d)
+        {
+            Entry entry;
+            string key = Key(d);
+            if (!entries.TryGetValue(key, out entry)) return null;
+            if (entry.Expires > 0 && entry.Expires <= now()) { entries.Remove(key); return null; }
+            return entry;
+        }
+        internal int NextExpiry
+        {
+            get
+            {
+                long soonest = long.MaxValue, time = now();
+                foreach (var key in entries.Where(pair => pair.Value.Expires > 0 && pair.Value.Expires <= time)
+                    .Select(pair => pair.Key).ToArray()) entries.Remove(key);
+                foreach (var entry in entries.Values)
+                    if (entry.Expires > 0) soonest = Math.Min(soonest, Math.Max(1, entry.Expires - time));
+                return soonest == long.MaxValue ? 0 : (int)Math.Min(int.MaxValue, soonest);
+            }
+        }
+    }
+
     // ===== 自绘弹窗：圆点 + 名称 + 电量 =====
     class PopupForm : Form
     {
         public List<DeviceInfo> Devices = new List<DeviceInfo>();
         public Action RefreshAction, SettingsAction;
         string activity = "";
-        public void SetActivity(string value) { activity = value; Invalidate(); }
+        public void SetActivity(string value)
+        {
+            activity = value ?? "";
+            if (IoBusy) Collapse();
+            ClearHover();
+            Invalidate();
+        }
+        bool IoBusy { get { return activity.Length != 0; } }
+        SettingFeedback feedback;
+        readonly System.Windows.Forms.Timer feedbackTimer = new System.Windows.Forms.Timer();
+        public void SetFeedback(SettingFeedback value)
+        {
+            feedback = value;
+            RefreshFeedback();
+        }
+        void RefreshFeedback()
+        {
+            feedbackTimer.Stop();
+            if (feedback != null)
+            {
+                foreach (var d in Devices) feedback.Get(d);
+                int delay = feedback.NextExpiry;
+                if (delay > 0) { feedbackTimer.Interval = delay; feedbackTimer.Start(); }
+            }
+            Invalidate();
+        }
         public Action ExitAction;
         public Action SetupAction;                             // 打开头像设置小工具
 
@@ -4219,6 +4497,17 @@ namespace mouseTOOLmrpt
         int logicalH;                                 // 当前逻辑高度（用于动画与绘制）
         int CircleD { get { return Avatars.CircleSize; } }
         int RowH { get { return Math.Max(60, CircleD + 18); } }
+        int RowHeight(DeviceInfo d) { return RowH + (HasViperOpenConfig(d) ? Gfx.Meta.Height + 4 : 0); }
+        int DeviceRowsHeight
+        {
+            get
+            {
+                if (Devices.Count == 0) return RowH;
+                int total = 0;
+                foreach (var d in Devices) total += RowHeight(d);
+                return total;
+            }
+        }
         Rectangle refreshRect = new Rectangle(-1, -1, 1, 1);
         Rectangle exitRect = new Rectangle(-1, -1, 1, 1);
         Rectangle setupRect = new Rectangle(-1, -1, 1, 1);
@@ -4231,7 +4520,14 @@ namespace mouseTOOLmrpt
         bool everActivated;
 
         public Action<DeviceInfo, int> RatePickAction;     // 回报率（Hz）
-        public Action<DeviceInfo, int> DpiModePickAction;  // 当前挡位 DPI 模式（0=正常，1=4:3，2=16:10）
+        public Action<DeviceInfo, int> DpiModePickAction;  // 当前挡位 DPI 模式
+        public Action DpiGainAction;                       // 调整全局 Y 轴增益
+        internal Action<System.Diagnostics.ProcessStartInfo> ToolAction;
+        const int MetaViperOpenConfig = 11;
+        const string ViperOpenConfigName = "ViperConfig 4";
+        const string ViperOpenConfigExe = @"ViperConfig4\ViperConfig4.exe";
+        // ViperConfig 4 由 Qiye-Theideamaker 开发，个人自编译工具单独放置。
+        const string ViperOpenConfigUrl = "https://github.com/Qiye-Theideamaker/ViperV4Pro-OpenConfig";
         public Action<DeviceInfo, int> SensorPickAction;   // 竞技固件（0/1/2）/ 赛场模式（0/1）
         public Action<DeviceInfo, int> SleepPickAction;    // 一级休眠（秒）
         public Action<DeviceInfo, int> K20PickAction;      // Scyrox 20K 模式（0/1）
@@ -4239,7 +4535,8 @@ namespace mouseTOOLmrpt
         public Action<DeviceInfo, int> DarmoModePickAction; // 达摩鲨电竞模式挡位（0/1/2）
         public Action SyncAction;                          // 打开灵敏度换算窗口
         static readonly int[] RateOptions = { 125, 500, 1000, 2000, 4000, 8000 };
-        static readonly int[] DpiModeOptions = { DpiModes.Normal, DpiModes.Stretch43, DpiModes.Stretch1610 };
+        static readonly int[] DpiModeOptions = { DpiModes.Normal, DpiModes.Stretch43, DpiModes.Stretch1610,
+            DpiModes.SuperLowY, DpiModes.ConfigureGain };
         static readonly int[] SensorOptions = { 0, 1, 2 };
         static readonly int[] SwitchOptions = { 0, 1 };
         static readonly int[] SleepOptions = { 10, 15, 20 };
@@ -4263,12 +4560,22 @@ namespace mouseTOOLmrpt
         readonly List<Rectangle> circleRects = new List<Rectangle>();  // 头像圆圈命中区（双击跳官网）
         readonly List<DeviceInfo> circleDevs = new List<DeviceInfo>();
 
-        // 动效：展开/收起时的高度动画 + 打开时淡入
+        // 展开/收起同步改变位置和尺寸，使用单调时钟，避免系统时间调整影响动画。
         readonly System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer fade = new System.Windows.Forms.Timer();
-        int animFrom, animTo;
-        DateTime animStart, fadeStart;
-        const int AnimMs = 160, FadeMs = 130;
+        readonly System.Diagnostics.Stopwatch motionClock = System.Diagnostics.Stopwatch.StartNew();
+        readonly bool animationsEnabled;
+        sealed class AvatarRenderCacheEntry
+        {
+            internal Image Source;
+            internal int PixelSize;
+            internal Bitmap Bitmap;
+        }
+        readonly List<AvatarRenderCacheEntry> avatarRenderCache = new List<AvatarRenderCacheEntry>();
+        Rectangle animFromBounds, animToBounds;
+        int animTo;
+        long animStart, fadeStart;
+        const int AnimMs = 220, FadeMs = 130;
 
         // 互动反馈：hover 高亮 + 按下态（签名：1/2/3=刷新/设置/退出，100+i=信息段，200+i=圆圈，300+i=档位项）
         Point hoverPt = new Point(-9999, -9999);
@@ -4290,7 +4597,16 @@ namespace mouseTOOLmrpt
         static string OptionLabel(int kind, int v, DeviceInfo d)
         {
             if (kind == 1) return v + " Hz";
-            if (kind == 8) return DpiModes.Label(v) + "（" + d.Dpi + " × " + DpiModes.YForMode(d.Dpi, v) + " DPI）";
+            if (kind == 8)
+            {
+                if (v == DpiModes.ConfigureGain)
+                    return "调整 Y 增益…（当前 " + DpiGainProfile.Percent.ToString("0.00", CultureInfo.InvariantCulture) + "%）";
+                string suffix = v == DpiModes.SuperLowY
+                    ? "（+" + DpiGainProfile.Percent.ToString("0.00", CultureInfo.InvariantCulture) + "%，"
+                    : "（";
+                int x = DpiModes.XForMode(d, v);
+                return DpiModes.Label(v) + suffix + x + " × " + DpiModes.YForMode(x, v) + " DPI）";
+            }
             if (kind == 2)
             {
                 if (d != null && d.Kind == "Scyrox") return v == 1 ? "开启" : "关闭";
@@ -4307,8 +4623,10 @@ namespace mouseTOOLmrpt
             if (kind == 1) return v == d.Rate;
             if (kind == 8)
             {
-                int targetY = DpiModes.YForMode(d.Dpi, v);
-                if (targetY <= 0 || d.DpiY != targetY) return false;
+                if (v == DpiModes.ConfigureGain) return false;
+                int x = DpiModes.XForMode(d, v);
+                int targetY = DpiModes.YForMode(x, v);
+                if (targetY <= 0 || d.Dpi != x || d.DpiY != targetY) return false;
                 return d.Kind != "Scyrox" || d.DpiIndependent == DpiModes.IndependentForMode(v);
             }
             if (kind == 2) return d.Kind == "Darmo" ? v == Reader.DarmoMode(d) : v == d.SensorMode;
@@ -4328,8 +4646,19 @@ namespace mouseTOOLmrpt
         }
         bool Expanded(DeviceInfo d) { return pickKind != 0 && d.Path == pickPath; }
 
-        public PopupForm()
+        static bool HasViperOpenConfig(DeviceInfo d)
         {
+            return d != null && d.Kind == "Razer" &&
+                (string.Equals(d.HwId, "1532:00e5", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(d.HwId, "1532:00e6", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 面板动效独立于 Windows 菜单动画，避免系统关闭菜单特效时整个展开过程直接跳变。
+        public PopupForm() : this(true) { }
+        internal PopupForm(bool enableAnimations)
+        {
+            animationsEnabled = enableAnimations;
+            ToolAction = LaunchTool;
             AutoScaleMode = AutoScaleMode.None;   // 布局全部由代码按 DPI 缩放，禁用 WinForms 自动缩放
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -4343,65 +4672,123 @@ namespace mouseTOOLmrpt
             Opacity = 0;   // 淡入起点（OnShown 里开始动效）
             anim.Interval = 16; anim.Tick += (s, e) => AnimTick();
             fade.Interval = 16; fade.Tick += (s, e) => FadeTick();
+            feedbackTimer.Tick += (s, e) => RefreshFeedback();
             Relayout();    // 先按空列表定一次尺寸，避免首次绘制时高度为 0
         }
 
         public void Relayout()
         {
-            int h = Pad + Math.Max(Devices.Count, 1) * RowH;
+            int h = Pad + DeviceRowsHeight;
             if (pickKind == 1 || pickKind == 2 || pickKind == 3 || pickKind == 5 || pickKind == 7 || pickKind == 8)
                 foreach (var d in Devices)
                     if (d.Path == pickPath) { h += OptCount * OptH; break; }
             h += 8 + (pickKind == 6 ? FooterH + 52 : FooterH) + Pad;   // pickKind=6：指针速度选项展开
 
-            if (Visible && !anim.Enabled && h == logicalH) return;
-            if (Visible && h != logicalH)
+            Point target = LocationFor(h, hasAnchor ? anchor : Location);
+            var bounds = new Rectangle(target, new Size((int)Math.Round(W * z), (int)Math.Round(h * z)));
+            if (anim.Enabled && animTo == h && animToBounds == bounds) return;
+            if (!anim.Enabled && h == logicalH && (!Visible || Bounds == bounds)) return;
+            if (Visible && animationsEnabled && Bounds != bounds)
             {
-                if (h > logicalH) Location = TargetLocation(h);   // 展开：先让开位置，避免动效期间超出屏幕下缘
-                animFrom = logicalH; animTo = h; animStart = DateTime.Now;
-                anim.Stop(); anim.Start();
+                StartMotion(bounds, h);
             }
             else
             {
-                ApplySize(h);
-                if (Visible) FitToScreen();
+                anim.Stop();
+                ApplyGeometry(Visible ? bounds : new Rectangle(Location, bounds.Size), h);
+                if (pickKind == 0) hasAnchor = false;
             }
         }
 
-        // 应用窗口高度并同步圆角 Region（入参为逻辑高度，内部换算成物理像素）
-        void ApplySize(int h)
+        void StartMotion(Rectangle bounds, int h)
         {
-            if (h < 1) h = 1;
-            logicalH = h;
-            ClientSize = new Size((int)Math.Round(W * z), (int)Math.Round(h * z));
-            using (var gp = Rounded(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height), (int)Math.Round(12 * z)))
-                Region = new Region(gp);
+            animFromBounds = Bounds; animToBounds = bounds;
+            animTo = h; animStart = motionClock.ElapsedMilliseconds;
+            anim.Stop(); anim.Start();
         }
 
-        // 高度展开/收起动画（ease-out cubic）
+        // 单次更新 Bounds，避免先移动后缩放。替换 Region 时释放上一帧的 GDI 资源。
+        void ApplyGeometry(Rectangle bounds, int h)
+        {
+            logicalH = Math.Max(1, h);
+            bool resized = Size != bounds.Size || Region == null;
+            Bounds = bounds;
+            if (resized)
+                using (var gp = Rounded(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height), (int)Math.Round(12 * z)))
+                {
+                    var previous = Region;
+                    Region = new Region(gp);
+                    if (previous != null) previous.Dispose();
+                }
+        }
+
+        void PruneAvatarRenderCache(int pixels)
+        {
+            for (int i = avatarRenderCache.Count - 1; i >= 0; i--)
+            {
+                var entry = avatarRenderCache[i];
+                bool used = false;
+                if (entry.PixelSize == pixels)
+                    for (int j = 0; j < Devices.Count; j++)
+                        if (Object.ReferenceEquals(Devices[j].Avatar, entry.Source)) { used = true; break; }
+                if (used)
+                    continue;
+                entry.Bitmap.Dispose();
+                avatarRenderCache.RemoveAt(i);
+            }
+        }
+
+        Bitmap AvatarForDisplay(Image source)
+        {
+            int pixels = Math.Max(1, (int)Math.Round(CircleD * z));
+            foreach (var entry in avatarRenderCache)
+                if (entry.PixelSize == pixels && Object.ReferenceEquals(entry.Source, source)) return entry.Bitmap;
+
+            var bitmap = new Bitmap(pixels, pixels, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(bitmap))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                DrawCover(g, source, new Rectangle(0, 0, pixels, pixels));
+            }
+            avatarRenderCache.Add(new AvatarRenderCacheEntry { Source = source, PixelSize = pixels, Bitmap = bitmap });
+            return bitmap;
+        }
+
+        internal static Rectangle MotionBounds(Rectangle from, Rectangle to, double progress)
+        {
+            double t = Math.Max(0, Math.Min(1, progress));
+            double eased = 1 - Math.Pow(1 - t, 3);
+            // 分别插值四条边，保证贴底时的上沿和下沿不会因独立取整而错开。
+            return Rectangle.FromLTRB(
+                (int)Math.Round(from.Left + (to.Left - from.Left) * eased),
+                (int)Math.Round(from.Top + (to.Top - from.Top) * eased),
+                (int)Math.Round(from.Right + (to.Right - from.Right) * eased),
+                (int)Math.Round(from.Bottom + (to.Bottom - from.Bottom) * eased));
+        }
+
         void AnimTick()
         {
-            double t = (DateTime.Now - animStart).TotalMilliseconds / AnimMs;
+            double t = (motionClock.ElapsedMilliseconds - animStart) / (double)AnimMs;
             if (t >= 1) { t = 1; anim.Stop(); }
-            double e = 1 - Math.Pow(1 - t, 3);
-            ApplySize((int)Math.Round(animFrom + (animTo - animFrom) * e));
-            if (t >= 1) FitToScreen();
+            var bounds = MotionBounds(animFromBounds, animToBounds, t);
+            ApplyGeometry(bounds, t >= 1 ? animTo : (int)Math.Round(bounds.Height / z));
+            if (t >= 1 && pickKind == 0) hasAnchor = false;
         }
 
         // 打开时淡入
         void FadeTick()
         {
-            double t = (DateTime.Now - fadeStart).TotalMilliseconds / FadeMs;
+            double t = (motionClock.ElapsedMilliseconds - fadeStart) / (double)FadeMs;
             if (t >= 1) { t = 1; fade.Stop(); }
             Opacity = t;
         }
 
         // 给定高度下「贴回屏幕工作区」的目标位置（logicH 为逻辑高度）
-        Point TargetLocation(int logicH)
+        Point LocationFor(int logicH, Point reference)
         {
             int pw = (int)Math.Round(W * z), ph = (int)Math.Round(logicH * z);
-            var wa = Screen.FromPoint(Location).WorkingArea;
-            int x = Location.X, y = Location.Y;
+            var wa = Screen.FromPoint(reference).WorkingArea;
+            int x = reference.X, y = reference.Y;
             if (x + pw > wa.Right) x = wa.Right - pw;
             if (y + ph > wa.Bottom) y = wa.Bottom - ph;
             if (x < wa.Left) x = wa.Left;
@@ -4409,16 +4796,14 @@ namespace mouseTOOLmrpt
             return new Point(x, y);
         }
 
-        // 保持在当前屏幕工作区内（避免展开档位列表后超出屏幕下缘）
-        void FitToScreen() { Location = TargetLocation(logicalH); }
-
         public void Collapse()
         {
             if (pickKind != 0)
             {
                 pickKind = 0; pickPath = null;
+                optRects.Clear(); optVals.Clear(); speedRects.Clear(); speedVals.Clear();
+                ClearHover();
                 Relayout();
-                if (hasAnchor) { Location = anchor; hasAnchor = false; }   // 回到展开前的位置
                 Invalidate();
             }
         }
@@ -4427,15 +4812,21 @@ namespace mouseTOOLmrpt
         {
             base.OnShown(e);
             Activate();
-            fadeStart = DateTime.Now; fade.Stop(); fade.Start();   // 打开时淡入
+            if (animationsEnabled) { fadeStart = motionClock.ElapsedMilliseconds; fade.Stop(); fade.Start(); }
+            else Opacity = 1;
         }
         protected override void OnActivated(EventArgs e) { base.OnActivated(e); everActivated = true; }
         protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); if (everActivated) Close(); }
-        protected override void OnFormClosed(FormClosedEventArgs e)
+        protected override void Dispose(bool disposing)
         {
-            anim.Dispose(); fade.Dispose();
-            hoverTip.Dispose();
-            base.OnFormClosed(e);
+            if (disposing)
+            {
+                anim.Dispose(); fade.Dispose(); feedbackTimer.Dispose();
+                hoverTip.Dispose();
+                foreach (var entry in avatarRenderCache) entry.Bitmap.Dispose();
+                avatarRenderCache.Clear();
+            }
+            base.Dispose(disposing);
         }
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
@@ -4449,6 +4840,7 @@ namespace mouseTOOLmrpt
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             if (z != 1f) g.ScaleTransform(z, z);   // 逻辑坐标 → 物理像素（高 DPI 下按比例放大，避免位图拉伸发虚）
+            PruneAvatarRenderCache(Math.Max(1, (int)Math.Round(CircleD * z)));
 
             using (var gp = Rounded(new Rectangle(1, 1, W - 3, logicalH - 3), 12))
                 g.DrawPath(Gfx.Border, gp);
@@ -4473,12 +4865,11 @@ namespace mouseTOOLmrpt
                 if (d.Avatar != null)   // 自定义头像：圆形裁切、按比例填满
                 {
                     var state = g.Save();
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                     using (var gp = new GraphicsPath())
                     {
                         gp.AddEllipse(circle);
                         g.SetClip(gp, CombineMode.Replace);
-                        DrawCover(g, d.Avatar, circle);
+                        g.DrawImage(AvatarForDisplay(d.Avatar), circle);
                     }
                     g.Restore(state);
                 }
@@ -4491,9 +4882,12 @@ namespace mouseTOOLmrpt
                 float detailsEnd;
                 {
                     float nx = 16 + CircleD + 12;
+                    var notice = feedback == null ? null : feedback.Get(d);
+                    float noticeWidth = notice == null ? 0 : g.MeasureString(notice.Text, Gfx.Meta).Width + 10;
                     string rate = d.Rate > 0 ? d.Rate + " Hz" : "";
                     float rateWidth = rate.Length == 0 ? 0 : g.MeasureString(rate, Gfx.Name).Width + 10;
-                    float nameWidth = Math.Min(g.MeasureString(d.Name, Gfx.Name).Width + 2, W - Pad - 138 - nx - rateWidth);
+                    float nameWidth = Math.Max(1, Math.Min(g.MeasureString(d.Name, Gfx.Name).Width + 2,
+                        W - Pad - 138 - nx - rateWidth - noticeWidth));
                     g.DrawString(d.Name, Gfx.Name, (d.Ok || d.Unknown) ? Gfx.NameFg : Gfx.NameDim,
                         new RectangleF(nx, nameY, nameWidth, Gfx.Name.Height), NameSf);
                     if (d.Rate > 0)
@@ -4503,6 +4897,13 @@ namespace mouseTOOLmrpt
                         bool act = clickable && pickKind == 1 && pickPath == d.Path;
                         if (act) pickX = rx;
                         DrawMeta(g, Gfx.Name, rate, rx, nameY, clickable, act, d, 1, Gfx.RateFg, Gfx.MetaHi);
+                    }
+                    if (notice != null)
+                    {
+                        var ink = notice.Status == SettingFeedback.State.Pending ? Gfx.MetaHi :
+                            notice.Status == SettingFeedback.State.Confirmed ? Gfx.SuccessFg : Gfx.WarningFg;
+                        g.DrawString(notice.Text, Gfx.Meta, ink,
+                            new RectangleF(W - Pad - 138 - noticeWidth + 6, nameY, noticeWidth, Gfx.Name.Height), MetaSf);
                     }
 
                     float mx = nx, my = nameY + 22;
@@ -4537,7 +4938,10 @@ namespace mouseTOOLmrpt
                             else if (ratio > 0)
                             {
                                 mx += 6;
-                                mx += DrawStretchBadge(g, mx, my, DpiModes.Label(ratio),
+                                string label = DpiModes.Label(ratio);
+                                if (ratio == DpiModes.SuperLowY)
+                                    label += " +" + DpiGainProfile.Percent.ToString("0.00", CultureInfo.InvariantCulture) + "%";
+                                mx += DrawStretchBadge(g, mx, my, label,
                                     ratio == DpiModes.Stretch1610 ? Color.FromArgb(112, 178, 240) : Color.FromArgb(246, 178, 64));
                             }
                             if (d.DpiOffset != 0 && d.DpiOffset >= -20 && d.DpiOffset <= 20)
@@ -4644,6 +5048,10 @@ namespace mouseTOOLmrpt
                     detailsEnd = mx;
                 }
 
+                if (HasViperOpenConfig(d))
+                    DrawMeta(g, Gfx.Meta, ViperOpenConfigName, 16 + CircleD + 12, nameY + 22 + Gfx.Meta.Height + 4,
+                        true, false, d, MetaViperOpenConfig, Gfx.RateFg, Gfx.MetaHi);
+
                 // 时间和续航靠右，空间不足时优先显示预计续航。
                 if (!d.Unknown && d.ReadAtUtc != DateTime.MinValue && !Reader.IsNoBattery(d))
                 {
@@ -4718,7 +5126,7 @@ namespace mouseTOOLmrpt
                     }
                 }
 
-                top += RowH;
+                top += RowHeight(d);
 
                 if (Expanded(d))   // 展开的档位列表（对齐到对应参数所在位置）
                 {
@@ -4851,6 +5259,9 @@ namespace mouseTOOLmrpt
             public static readonly SolidBrush OptHover = new SolidBrush(Color.FromArgb(238, 238, 238));
             public static readonly SolidBrush OptHoverBg = new SolidBrush(Color.FromArgb(34, 255, 255, 255));
             public static readonly SolidBrush OptPressBg = new SolidBrush(Color.FromArgb(66, 255, 255, 255));
+            public static readonly SolidBrush MetaActiveBg = new SolidBrush(Color.FromArgb(28, 122, 196, 255));
+            public static readonly SolidBrush SuccessFg = new SolidBrush(Color.FromArgb(112, 214, 149));
+            public static readonly SolidBrush WarningFg = new SolidBrush(Color.FromArgb(246, 178, 96));
             public static readonly SolidBrush FooterFg = new SolidBrush(Color.FromArgb(160, 160, 160));
             public static readonly SolidBrush FooterHover = new SolidBrush(Color.FromArgb(228, 228, 228));
             public static readonly SolidBrush EmptyFg = new SolidBrush(Color.FromArgb(150, 150, 150));
@@ -4921,13 +5332,17 @@ namespace mouseTOOLmrpt
         // 统一按"整行字高垂直居中"绘制，避免中/英各段基线不一致导致高低不齐
         float DrawMeta(Graphics g, Font f, string s, float mx, float my, bool clickable, bool active, DeviceInfo d, int kind, SolidBrush dim, SolidBrush hi)
         {
-            clickable = clickable && d.Ok;
+            clickable = clickable && (d.Ok || kind == MetaViperOpenConfig);
             float w = g.MeasureString(s, f).Width;
             var hit = new Rectangle((int)mx - 3, (int)my - 2, (int)w + 6, f.Height + 4);
             int sig = 100 + metaRects.Count;
-            bool pressed = clickable && pressSig == sig;
-            bool hover = clickable && (pressed || hit.Contains(hoverPt));
-            SolidBrush b = active ? hi : pressed ? Gfx.White : hover ? Gfx.MetaHover : dim;
+            bool enabled = clickable && !IoBusy;
+            bool pressed = enabled && pressSig == sig;
+            bool hover = enabled && (pressed || hit.Contains(hoverPt));
+            if (enabled && (active || hover))
+                using (var gp = Rounded(hit, 4))
+                    g.FillPath(pressed ? Gfx.OptPressBg : active ? Gfx.MetaActiveBg : Gfx.OptHoverBg, gp);
+            SolidBrush b = clickable && IoBusy ? Gfx.Dim : active ? hi : pressed ? Gfx.White : hover ? Gfx.White : dim;
             g.DrawString(s, f, b, new RectangleF(mx, my, w + 2f, f.Height), MetaSf);
             if (clickable)
             {
@@ -4940,9 +5355,11 @@ namespace mouseTOOLmrpt
         // 计算鼠标所在元素的签名（0=无）
         int SigAt(Point p)
         {
-            for (int i = 0; i < metaRects.Count; i++) if (metaRects[i].Contains(p)) return 100 + i;
+            if (!IoBusy)
+                for (int i = 0; i < metaRects.Count; i++) if (metaRects[i].Contains(p)) return 100 + i;
             for (int i = 0; i < circleRects.Count; i++) if (circleRects[i].Contains(p) && HasDriver(circleDevs[i])) return 200 + i;
-            for (int i = 0; i < optRects.Count; i++) if (optRects[i].Contains(p)) return 300 + i;
+            if (!IoBusy)
+                for (int i = 0; i < optRects.Count; i++) if (optRects[i].Contains(p)) return 300 + i;
             for (int i = 0; i < speedRects.Count; i++) if (speedRects[i].Contains(p)) return 400 + i;
             if (refreshRect.Contains(p)) return 1;
             if (settingsRect.Contains(p)) return 7;
@@ -4973,10 +5390,21 @@ namespace mouseTOOLmrpt
             }
         }
 
+        string HintForSig(int sig)
+        {
+            if (sig >= 100 && sig < 200)
+            {
+                int index = sig - 100;
+                if (index >= 0 && index < metaKinds.Count && metaKinds[index] == MetaViperOpenConfig)
+                    return "双击打开 ViperConfig 4（第三方配置工具）";
+            }
+            return HoverHint(sig);
+        }
+
         void UpdateHoverTip(int sig)
         {
-            string next = HoverHint(sig);
-            if (next == HoverHint(hovSig) || IsDisposed || Disposing) return;
+            string next = HintForSig(sig);
+            if (next == HintForSig(hovSig) || IsDisposed || Disposing) return;
             if (IsHandleCreated) hoverTip.Hide(this);
             hoverTip.SetToolTip(this, next);
         }
@@ -4998,12 +5426,17 @@ namespace mouseTOOLmrpt
 
         protected override void OnMouseLeave(EventArgs e)
         {
+            ClearHover();
+            base.OnMouseLeave(e);
+        }
+
+        void ClearHover()
+        {
             hoverPt = new Point(-9999, -9999);
             UpdateHoverTip(0);
             hovSig = 0; pressSig = -1;
             Cursor = Cursors.Default;
             Invalidate();
-            base.OnMouseLeave(e);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -5041,6 +5474,14 @@ namespace mouseTOOLmrpt
             for (int i = 0; i < optRects.Count; i++)          // 选中某档位
                 if (optRects[i].Contains(p))
                 {
+                    if (IoBusy) return;
+                    if (pickKind == 8 && optVals[i] == DpiModes.ConfigureGain)
+                    {
+                        Action adjust = DpiGainAction;
+                        Close();
+                        if (adjust != null) adjust();
+                        return;
+                    }
                     DeviceInfo dev = null;
                     foreach (var d in Devices) if (d.Path == pickPath) { dev = d; break; }
                     if (dev != null)
@@ -5060,7 +5501,12 @@ namespace mouseTOOLmrpt
                 }
 
             for (int i = 0; i < metaRects.Count; i++)         // 点信息段展开/收起
-                if (metaRects[i].Contains(p)) { Toggle(metaKinds[i], metaDevs[i].Path); return; }
+                if (metaRects[i].Contains(p))
+                {
+                    if (metaKinds[i] == MetaViperOpenConfig) return;
+                    if (!IoBusy) Toggle(metaKinds[i], metaDevs[i].Path);
+                    return;
+                }
 
             if (speedRect.Contains(p))   // 指针速度：左键在 8/6/4 间循环，右键展开 4-15
             {
@@ -5074,17 +5520,7 @@ namespace mouseTOOLmrpt
             if (setupRect.Contains(p)) { var s = SetupAction; if (s != null) s(); return; }
             if (advRect.Contains(p))
             {
-                string dir = Path.GetDirectoryName(Application.ExecutablePath);
-                string exe = Path.Combine(dir, "ClickSyncMouseTester.exe");
-                if (!File.Exists(exe))
-                {
-                    MessageBox.Show("缺少 ClickSyncMouseTester.exe，请放入以下目录\n" + dir,
-                        "鼠标电量", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return;
-                }
-                Close();   // 面板是 TopMost，不关会盖住 ClickSync
-                var psi = new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = dir };
-                ThreadPool.QueueUserWorkItem(_ => OpenAdvanced(psi));
+                OpenTool("ClickSyncMouseTester.exe");
                 return;
             }
             if (syncRect.Contains(p)) { var s = SyncAction; Close(); if (s != null) s(); return; }
@@ -5097,9 +5533,41 @@ namespace mouseTOOLmrpt
         {
             if (e.Button != MouseButtons.Left) return;
             Point p = ToLogical(e.Location);
+            for (int i = 0; i < metaRects.Count; i++)
+                if (metaRects[i].Contains(p) && metaKinds[i] == MetaViperOpenConfig)
+                {
+                    if (!IoBusy && HasViperOpenConfig(metaDevs[i])) OpenTool(ViperOpenConfigExe);
+                    return;
+                }
             for (int i = 0; i < circleRects.Count; i++)
                 if (circleRects[i].Contains(p)) { OpenDriver(circleDevs[i]); return; }
             base.OnMouseDoubleClick(e);
+        }
+
+        void OpenTool(string relativePath)
+        {
+            string exe = Path.Combine(Application.StartupPath, relativePath);
+            ToolAction(new System.Diagnostics.ProcessStartInfo(exe)
+                { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) });
+        }
+
+        void LaunchTool(System.Diagnostics.ProcessStartInfo psi)
+        {
+            if (!File.Exists(psi.FileName))
+            {
+                string missing = "未找到本地程序\n" + psi.FileName;
+                if (Path.GetFileName(psi.FileName) != "ViperConfig4.exe")
+                    MessageBox.Show(missing, "鼠标电量", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                else if (MessageBox.Show(missing + "\n\n要打开原作者的 GitHub 项目页吗？",
+                    ViperOpenConfigName, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    try { System.Diagnostics.Process.Start(ViperOpenConfigUrl); }
+                    catch (System.ComponentModel.Win32Exception) { MessageBox.Show(ViperOpenConfigUrl, ViperOpenConfigName); }
+                }
+                return;
+            }
+            Close();   // 先收起置顶面板，后台唤起工具。
+            ThreadPool.QueueUserWorkItem(_ => OpenAdvanced(psi));
         }
 
         static bool HasDriver(DeviceInfo d)
@@ -5116,31 +5584,43 @@ namespace mouseTOOLmrpt
             try { System.Diagnostics.Process.Start(url); } catch { }
         }
 
-        // 优先激活同目录的测试窗口，不终止其他程序或其他目录的实例。
+        // 仅在用户操作时查找相同完整路径的窗口，避免重复启动设备工具。
+        static readonly object toolLaunchLock = new object();
         static void OpenAdvanced(System.Diagnostics.ProcessStartInfo psi)
         {
+            string name = Path.GetFileNameWithoutExtension(psi.FileName);
             try
             {
-                foreach (var proc in System.Diagnostics.Process.GetProcessesByName("ClickSyncMouseTester"))
+                lock (toolLaunchLock)
                 {
-                    using (proc)
+                    foreach (var proc in System.Diagnostics.Process.GetProcessesByName(name))
                     {
-                        try
+                        using (proc)
                         {
-                            if (!string.Equals(proc.MainModule.FileName, psi.FileName, StringComparison.OrdinalIgnoreCase)) continue;
-                            for (int i = 0; i < 10 && proc.MainWindowHandle == IntPtr.Zero; i++) { Thread.Sleep(150); proc.Refresh(); }
-                            if (proc.MainWindowHandle == IntPtr.Zero || !proc.Responding) continue;
-                            ShowWindow(proc.MainWindowHandle, 9);
-                            SetForegroundWindow(proc.MainWindowHandle);
-                            return;
+                            try
+                            {
+                                if (!string.Equals(proc.MainModule.FileName, psi.FileName, StringComparison.OrdinalIgnoreCase)) continue;
+                                for (int i = 0; i < 10 && proc.MainWindowHandle == IntPtr.Zero && !proc.HasExited; i++)
+                                { Thread.Sleep(150); proc.Refresh(); }
+                                if (proc.HasExited) continue;
+                                if (proc.MainWindowHandle == IntPtr.Zero || !proc.Responding)
+                                    throw new IOException("程序已运行，请检查系统托盘或稍后重试。");
+                                ShowWindow(proc.MainWindowHandle, 9);
+                                SetForegroundWindow(proc.MainWindowHandle);
+                                return;
+                            }
+                            catch (System.ComponentModel.Win32Exception) { }
+                            catch (InvalidOperationException) { }
                         }
-                        catch (System.ComponentModel.Win32Exception) { }
-                        catch (InvalidOperationException) { }
                     }
+                    using (System.Diagnostics.Process.Start(psi)) { }
                 }
-                System.Diagnostics.Process.Start(psi);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                MessageBox.Show("无法打开 " + name + "。\n" + ex.Message, "鼠标电量",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
@@ -5151,14 +5631,15 @@ namespace mouseTOOLmrpt
         {
             if (pickKind == kind && pickPath == path)   // 点同一项 -> 收起并还原位置
             {
-                pickKind = 0; pickPath = null;
-                Relayout();
-                if (hasAnchor) { Location = anchor; hasAnchor = false; }
+                Collapse();
+                return;
             }
             else                                        // 新展开或切换到另一项
             {
-                if (pickKind == 0) { anchor = Location; hasAnchor = true; }
+                if (!hasAnchor) { anchor = Location; hasAnchor = true; }
                 pickKind = kind; pickPath = path;
+                optRects.Clear(); optVals.Clear(); speedRects.Clear(); speedVals.Clear();
+                ClearHover();
                 Relayout();
             }
             Invalidate();
@@ -5177,10 +5658,54 @@ namespace mouseTOOLmrpt
         }
     }
 
+    // 开始菜单请求显示面板。复用托盘的隐藏窗口，不需要常驻轮询。
+    static class PanelLaunch
+    {
+        internal const int ShowMessage = 0x8000 + 73; // WM_APP
+        internal static readonly string HostTitle = "mouseTOOLmrpt.TrayHost|" + Application.ExecutablePath;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindow(string className, string title);
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+        [DllImport("user32.dll")]
+        static extern bool AllowSetForegroundWindow(int processId);
+        [DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+        internal static bool TryShowExisting()
+        {
+            // 登录自启动可能刚拿到互斥锁，还没创建窗口。只让第二个进程短暂等待。
+            IntPtr window = FindWindow(null, HostTitle);
+            for (int i = 0; window == IntPtr.Zero && i < 20; i++)
+            {
+                Thread.Sleep(50);
+                window = FindWindow(null, HostTitle);
+            }
+            int pid;
+            if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out pid) == 0) return false;
+            try
+            {
+                using (var process = System.Diagnostics.Process.GetProcessById(pid))
+                {
+                    // 不将另一个目录的便携版或旧版当作当前安装版。
+                    if (!string.Equals(process.MainModule.FileName, Application.ExecutablePath,
+                        StringComparison.OrdinalIgnoreCase)) return false;
+                    AllowSetForegroundWindow(pid);
+                    return PostMessage(window, ShowMessage, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+        }
+    }
+
     // ===== 托盘应用 =====
-    // 仅用于跨线程回调与系统消息（设备插拔/睡眠唤醒）
+    // 跨线程回调、系统消息和面板唤起请求
     class MessageForm : Form
     {
+        public MessageForm() { Text = PanelLaunch.HostTitle; }
         public Action<int, int> MessageHook;
         public Action<IntPtr> MouseInput;
         protected override void WndProc(ref Message m)
@@ -5202,7 +5727,7 @@ namespace mouseTOOLmrpt
         }
     }
 
-    // 灵敏度换算：两只鼠标沿同一方向同步滑动，用原始计数拟合比例并给出推荐 DPI（不写入设备）
+    // 灵敏度换算：支持两只鼠标同步滑动与单手先后测量，只给出建议 DPI，不写入设备。
     // 算法移植自 ClickSyncMouseTester（MIT）：等时间分箱 + 时滞搜索 + 稳健最小二乘拟合
     class SyncForm : Form
     {
@@ -5219,14 +5744,21 @@ namespace mouseTOOLmrpt
         readonly Label lblRuns = new Label();
         readonly Button btnStart = new Button();
         readonly Button btnReset = new Button();
+        readonly Button btnModeBoth = new Button();
+        readonly Button btnModeOne = new Button();
         readonly Button btnAxisXY = new Button();
         readonly Button btnAxisX = new Button();
         readonly Button btnAxisY = new Button();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
 
         bool measuring;
+        bool singleHand;
+        int singlePhase;                       // 0=参考鼠标，1=目标鼠标
         DeviceInfo refDev, tgtDev;
         List<string> refSources, tgtSources;
+        double singleRefPath;
+        int singleRefPackets;
+        List<RawMice.Point> singleRefPoints;
         int startDpi;
         int axis;                                  // 0=双轴综合 1=水平 X 2=垂直 Y
         double readyAt, finishAt = -1, goal, progress;
@@ -5257,12 +5789,18 @@ namespace mouseTOOLmrpt
 
             var title = new Label();
             title.Text = Text;
-            title.SetBounds(16, 12, 300, 22);
+            title.SetBounds(16, 12, 116, 22);
             title.Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold);
             title.ForeColor = C(232, 232, 232);
             title.BackColor = Color.Transparent;
             title.MouseDown += DragStart; title.MouseMove += DragMove; title.MouseUp += DragEnd;
             Controls.Add(title);
+
+            InitModeBtn(btnModeBoth, "两只鼠标同步", 136, 8, 112);
+            InitModeBtn(btnModeOne, "单手先后测量", 256, 8, 112);
+            btnModeBoth.Click += (s, e) => SetMode(false);
+            btnModeOne.Click += (s, e) => SetMode(true);
+            Controls.AddRange(new Control[] { btnModeBoth, btnModeOne });
 
             var close = new Label { Text = "×", Left = 520, Top = 8, Width = 24, Height = 24, TextAlign = ContentAlignment.MiddleCenter, ForeColor = C(160, 160, 160), BackColor = Color.Transparent };
             close.MouseEnter += (s, e) => close.ForeColor = C(246, 178, 64);
@@ -5327,6 +5865,7 @@ namespace mouseTOOLmrpt
             timer.Tick += (s, e) => Tick();
 
             FillCombos();
+            SetModeStyle();
             ClearRuns();
         }
 
@@ -5372,6 +5911,38 @@ namespace mouseTOOLmrpt
             b.FlatAppearance.BorderColor = Color.FromArgb(70, 70, 70);
             b.FlatAppearance.BorderSize = 1;
             b.FlatAppearance.MouseOverBackColor = Color.FromArgb(58, 58, 58);
+        }
+
+        static void InitModeBtn(Button b, string t, int x, int y, int w)
+        {
+            b.Text = t;
+            b.SetBounds(x, y, w, 30);
+            b.FlatStyle = FlatStyle.Flat;
+            b.BackColor = Color.FromArgb(46, 46, 46);
+            b.ForeColor = Color.FromArgb(200, 200, 200);
+            b.UseVisualStyleBackColor = false;
+            b.FlatAppearance.BorderColor = Color.FromArgb(70, 70, 70);
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(58, 58, 58);
+            b.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold);
+        }
+
+        void SetModeStyle()
+        {
+            btnModeBoth.BackColor = singleHand ? C(46, 46, 46) : C(70, 56, 34);
+            btnModeBoth.ForeColor = singleHand ? C(200, 200, 200) : C(246, 178, 64);
+            btnModeBoth.FlatAppearance.BorderColor = singleHand ? C(70, 70, 70) : C(120, 90, 40);
+            btnModeOne.BackColor = singleHand ? C(70, 56, 34) : C(46, 46, 46);
+            btnModeOne.ForeColor = singleHand ? C(246, 178, 64) : C(200, 200, 200);
+            btnModeOne.FlatAppearance.BorderColor = singleHand ? C(120, 90, 40) : C(70, 70, 70);
+        }
+
+        void SetMode(bool sequential)
+        {
+            if (measuring || singleHand == sequential) return;
+            singleHand = sequential;
+            SetModeStyle();
+            ClearRuns();
         }
 
         void InitAxisBtn(Button b, string t, int x, int w)
@@ -5629,13 +6200,25 @@ namespace mouseTOOLmrpt
             for (int i = 0; i < tl.Length; i++) cmbTgt.Items.Add(tl[i]);
 
             int ri = 0;
-            for (int i = 0; i < refs.Count; i++) if (refs[i].Kind == "Razer") { ri = i; break; }
+            int v4 = tgts.FindIndex(d => d.Kind == "Razer" &&
+                (string.Equals(d.HwId, "1532:00e5", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(d.HwId, "1532:00e6", StringComparison.OrdinalIgnoreCase)));
             int ti = -1;
-            for (int i = 0; i < tgts.Count; i++)
+            if (v4 >= 0)
             {
-                if (i < refs.Count && CanSameDevice(ri, i)) continue;
-                ti = i;
-                if (tgts[i].Kind == "ATK") break;
+                ti = v4;
+                int alternate = refs.FindIndex(d => !string.Equals(d.Id, tgts[ti].Id, StringComparison.OrdinalIgnoreCase));
+                if (alternate >= 0) ri = alternate;
+            }
+            else
+            {
+                for (int i = 0; i < refs.Count; i++) if (refs[i].Kind == "Razer") { ri = i; break; }
+                for (int i = 0; i < tgts.Count; i++)
+                {
+                    if (CanSameDevice(ri, i)) continue;
+                    ti = i;
+                    if (tgts[i].Kind == "ATK") break;
+                }
             }
             if (ti < 0 && tgts.Count > 0)
             {
@@ -5689,6 +6272,10 @@ namespace mouseTOOLmrpt
             runs.Clear();
             progress = 0;
             finishAt = -1;
+            singlePhase = 0;
+            singleRefPath = 0;
+            singleRefPackets = 0;
+            singleRefPoints = null;
             lblResult.Text = "建议 DPI  —";
             lblRuns.Text = "仅测量，不会更改鼠标设置";
             measurements.SetToolTip(lblResult, "");
@@ -5698,7 +6285,9 @@ namespace mouseTOOLmrpt
             string issue = SelectionIssue();
             btnStart.Enabled = issue.Length == 0;
             btnStart.BackColor = btnStart.Enabled ? C(246, 178, 64) : C(155, 155, 155);
-            Msg(btnStart.Enabled ? "并排握稳两只鼠标，" + DirText() + "匀速滑动约 10 厘米后自动结束" : issue, !btnStart.Enabled);
+            Msg(btnStart.Enabled ? (singleHand
+                ? "单手先后滑过相同路径，建议沿" + DirText() + "直线移动"
+                : "并排握稳两只鼠标，" + DirText() + "匀速滑动约 10 厘米后自动结束") : issue, !btnStart.Enabled);
             plotRef = plotTgt = null;
             plotHasData = false;
             plotNote = "";
@@ -5722,9 +6311,12 @@ namespace mouseTOOLmrpt
         void SetMeasuring(bool active)
         {
             measuring = active;
-            btnStart.Text = active ? "停止测量" : runs.Count > 0 ? "再次测量" : "开始测量";
+            btnStart.Text = active
+                ? (singleHand ? (singlePhase == 0 ? "结束参考鼠标测量" : "结束目标鼠标测量") : "停止测量")
+                : runs.Count > 0 ? "再次测量" : "开始测量";
             cmbRef.Enabled = cmbTgt.Enabled = !active;
             btnAxisXY.Enabled = btnAxisX.Enabled = btnAxisY.Enabled = !active;
+            btnModeBoth.Enabled = btnModeOne.Enabled = !active;
             btnReset.Visible = !active && runs.Count > 0;
         }
 
@@ -5734,7 +6326,14 @@ namespace mouseTOOLmrpt
             string issue = SelectionIssue();
             if (issue.Length > 0) { Msg(issue, true); return; }
             startDpi = axis == 2 && tgtDev.DpiY > 0 ? tgtDev.DpiY : tgtDev.Dpi;
-            goal = startDpi * SensMatch.GoalCm / 2.54;
+            singlePhase = 0;
+            singleRefPath = 0;
+            singleRefPackets = 0;
+            singleRefPoints = null;
+            int phaseDpi = singleHand && axis == 2 && refDev.DpiY > 0 ? refDev.DpiY : refDev.Dpi;
+            if (!singleHand) phaseDpi = startDpi;
+            if (phaseDpi < 50) phaseDpi = startDpi;
+            goal = phaseDpi * SensMatch.GoalCm / 2.54;
             progress = 0; finishAt = -1;
             // 只查询 Windows 接口映射，每次测量重建一次，不向鼠标发送额外的 HID 命令。
             List<RawMice.MouseRef> raw;
@@ -5760,7 +6359,7 @@ namespace mouseTOOLmrpt
             if (!RawMice.Begin()) { Msg("无法启动鼠标采样，请关闭换算窗口后重试", true); return; }
             readyAt = SensMatch.PrepMs;
             SetMeasuring(true);
-            Msg("请并排握稳两只鼠标", false);
+            Msg(singleHand ? "准备好参考鼠标后，沿" + DirText() + "直线滑动，再点击结束" : "请并排握稳两只鼠标", false);
             plotRef = plotTgt = null;
             plotHasData = false;
             plotNote = "";
@@ -5771,6 +6370,7 @@ namespace mouseTOOLmrpt
         void StopMeasure()
         {
             if (!measuring) return;
+            if (singleHand) { StopSinglePhase(); return; }
             if (finishAt >= 0) { Complete(); return; }
             timer.Stop();
             RawMice.End();
@@ -5788,6 +6388,11 @@ namespace mouseTOOLmrpt
 
             RawMice.Track rt = RawMice.SnapshotFor(refSources, axis, readyAt);
             RawMice.Track tt = RawMice.SnapshotFor(tgtSources, axis, readyAt);
+            if (singleHand)
+            {
+                TickSingle(now, rt, tt);
+                return;
+            }
             double rpath = rt == null ? 0 : SensMatch.AxisPath(rt.Points, readyAt, axis);
             double tpath = tt == null ? 0 : SensMatch.AxisPath(tt.Points, readyAt, axis);
             progress = Math.Min(1, tpath / Math.Max(1, goal));
@@ -5817,6 +6422,142 @@ namespace mouseTOOLmrpt
             if (finishAt >= 0 && now >= finishAt + SensMatch.DrainMs) Complete();
         }
 
+        void TickSingle(double now, RawMice.Track rt, RawMice.Track tt)
+        {
+            RawMice.Track active = singlePhase == 0 ? rt : tt;
+            double path = active == null ? 0 : SensMatch.AxisPath(active.Points, readyAt, axis);
+            progress = Math.Min(1, path / Math.Max(1, goal));
+            plotRef = singlePhase == 0 ? (rt == null ? null : rt.Points) : singleRefPoints;
+            plotTgt = singlePhase == 0 || tt == null ? null : tt.Points;
+            plotT0 = readyAt;
+            plotScale = singlePhase == 0 || path <= 1 ? 1 : singleRefPath / path;
+            plotHasData = (plotRef != null && plotRef.Count >= 2) || (plotTgt != null && plotTgt.Count >= 2);
+            plotNote = singlePhase == 0 ? "参考路径" :
+                path > 1 ? "路径比例 " + plotScale.ToString("0.000") : "等待目标鼠标输入";
+
+            if (now - readyAt > SensMatch.TimeoutMs * 4)
+            {
+                FinishWith(SensMatch.Fail.Timeout);
+                return;
+            }
+            string mouse = singlePhase == 0 ? "参考鼠标" : "目标鼠标";
+            if (path < 30)
+                Msg("正在记录" + mouse + "，沿" + DirText() + "方向滑动后点击结束", false);
+            else
+                Msg("正在记录" + mouse + "  ·  路径 " + path.ToString("0") +
+                    "  ·  点击「" + (singlePhase == 0 ? "结束参考鼠标测量" : "结束目标鼠标测量") + "」", false);
+            Invalidate(new Rectangle(16, 192, 528, 8));
+            Invalidate(plotRect);
+        }
+
+        void StopSinglePhase()
+        {
+            double now = RawMice.Now;
+            List<string> sources = singlePhase == 0 ? refSources : tgtSources;
+            RawMice.Track track = RawMice.SnapshotFor(sources, axis, readyAt);
+            List<RawMice.Point> window = track == null ? new List<RawMice.Point>() : PointsAfter(track.Points, readyAt);
+            double path = SensMatch.AxisPath(window, double.NegativeInfinity, axis);
+            int packets = window.Count;
+            double first = window.Count == 0 ? now : window[0].T;
+            double last = window.Count == 0 ? now : window[window.Count - 1].T;
+            double duration = last - first;
+            double straight = SensMatch.DirectionConsistency(window, double.NegativeInfinity, axis);
+            if (packets < 12 || path < 400 || duration < 300)
+            {
+                RestartSinglePhase(now, "采样距离或时间不足，请滑得更远一些后再点结束");
+                return;
+            }
+            if (straight < 0.70)
+            {
+                RestartSinglePhase(now, "路径里有较多来回修正，请沿直线重新滑动");
+                return;
+            }
+
+            if (singlePhase == 0)
+            {
+                singleRefPath = path;
+                singleRefPackets = packets;
+                singlePhase = 1;
+                readyAt = now + SensMatch.PrepMs;
+                singleRefPoints = RebasePoints(window, readyAt);
+                int phaseDpi = axis == 2 && tgtDev.DpiY > 0 ? tgtDev.DpiY : tgtDev.Dpi;
+                goal = Math.Max(1, phaseDpi * SensMatch.GoalCm / 2.54);
+                progress = 0;
+                finishAt = -1;
+                plotRef = singleRefPoints;
+                plotTgt = null;
+                plotT0 = readyAt;
+                plotScale = 1;
+                plotHasData = singleRefPoints.Count >= 2;
+                plotNote = "参考路径已记录";
+                SetMeasuring(true);
+                Msg("参考鼠标已记录。换成目标鼠标，从相同起点沿相同路径滑动", false);
+                Invalidate();
+                return;
+            }
+
+            SensMatch.Result result;
+            SensMatch.Fail fail = SensMatch.AnalyzeSequential(singleRefPath, path, startDpi, out result);
+            if (fail != SensMatch.Fail.None)
+            {
+                RestartSinglePhase(now, FailText(fail));
+                return;
+            }
+            result.PacketsRef = singleRefPackets;
+            result.PacketsTgt = packets;
+            timer.Stop();
+            RawMice.End();
+            SetMeasuring(false);
+            progress = 1;
+            SaveResult(result, singleRefPoints, window, readyAt);
+        }
+
+        void RestartSinglePhase(double now, string message)
+        {
+            readyAt = now + SensMatch.PrepMs;
+            progress = 0;
+            finishAt = -1;
+            if (singlePhase == 0)
+            {
+                plotRef = plotTgt = null;
+                plotHasData = false;
+                plotNote = "";
+            }
+            else
+            {
+                singleRefPoints = RebasePoints(singleRefPoints, readyAt);
+                plotRef = singleRefPoints;
+                plotTgt = null;
+                plotT0 = readyAt;
+                plotHasData = singleRefPoints != null && singleRefPoints.Count >= 2;
+                plotNote = "参考路径已记录";
+            }
+            Msg(message + "  ·  正在重新准备", true);
+            Invalidate();
+        }
+
+        static List<RawMice.Point> PointsAfter(List<RawMice.Point> points, double from)
+        {
+            var copy = new List<RawMice.Point>();
+            if (points == null) return copy;
+            for (int i = 0; i < points.Count; i++)
+                if (points[i].T >= from)
+                    copy.Add(new RawMice.Point { T = points[i].T, X = points[i].X, Y = points[i].Y });
+            return copy;
+        }
+
+        static List<RawMice.Point> RebasePoints(List<RawMice.Point> points, double newStart)
+        {
+            var copy = new List<RawMice.Point>();
+            if (points == null || points.Count == 0) return copy;
+            double oldStart = points[0].T;
+            for (int i = 0; i < points.Count; i++)
+                copy.Add(new RawMice.Point {
+                    T = newStart + (points[i].T - oldStart), X = points[i].X, Y = points[i].Y
+                });
+            return copy;
+        }
+
         void Complete()
         {
             timer.Stop();
@@ -5837,6 +6578,11 @@ namespace mouseTOOLmrpt
             SensMatch.Fail f = SensMatch.Analyze(rt.Points, tt.Points, begin, end, startDpi, axis, out r);
             if (f != SensMatch.Fail.None) { FinishWith(f); return; }
 
+            SaveResult(r, rt.Points, tt.Points, readyAt);
+        }
+
+        void SaveResult(SensMatch.Result r, List<RawMice.Point> reference, List<RawMice.Point> target, double from)
+        {
             runs.Add(r.Dpi);
             int avg = Average(runs);
             progress = 1;
@@ -5844,18 +6590,28 @@ namespace mouseTOOLmrpt
             lblResult.Text = "建议 " + avg + " DPI";
             lblRuns.Text = runs.Count == 1 ? "再次测量可取平均值" :
                 runs.Count + " 次平均  ·  最大偏差 " + SpreadPercent(runs, avg).ToString("0.0") + "%";
-            string detail = string.Format("本次 {0} → {1} DPI（{2}）\n残差 {3:0.0}%  ·  分段偏差 {4:0.00}%",
-                startDpi, r.Dpi, Percent(r.Scale - 1), r.Residual * 100, r.Spread * 100);
-            if (axis == 0) detail += string.Format("  ·  角度 {0:0.0}°", r.RotationDeg);
-            detail += string.Format("\n采样包数  参考 {0}  ·  目标 {1}", rt.Packets, tt.Packets);
+            string detail;
+            if (r.Sequential)
+            {
+                detail = string.Format("本次 {0} → {1} DPI（{2}）\n参考路径 {3:0}  ·  目标路径 {4:0}",
+                    startDpi, r.Dpi, Percent(r.Scale - 1), r.ReferencePath, r.TargetPath);
+                detail += "\n单手先后测量依赖两次滑动经过相同距离";
+            }
+            else
+            {
+                detail = string.Format("本次 {0} → {1} DPI（{2}）\n残差 {3:0.0}%  ·  分段偏差 {4:0.00}%",
+                    startDpi, r.Dpi, Percent(r.Scale - 1), r.Residual * 100, r.Spread * 100);
+                if (axis == 0) detail += string.Format("  ·  角度 {0:0.0}°", r.RotationDeg);
+            }
+            detail += string.Format("\n采样点  参考 {0}  ·  目标 {1}", r.PacketsRef, r.PacketsTgt);
             if (runs.Count > 1) detail += "\n最近结果  " + RecentText(runs);
             measurements.SetToolTip(lblResult, detail);
             measurements.SetToolTip(lblRuns, detail);
-            plotRef = rt.Points; plotTgt = tt.Points; plotT0 = readyAt;
+            plotRef = reference; plotTgt = target; plotT0 = from;
             plotScale = r.Scale;
             plotHasData = true;
-            plotNote = "比例 " + r.Scale.ToString("0.000");
-            Msg("请在官方驱动中手动设置目标鼠标的 DPI", false);
+            plotNote = (r.Sequential ? "先后路径比例 " : "比例 ") + r.Scale.ToString("0.000");
+            Msg("建议值仅供参考，请手动设置目标鼠标 DPI", false);
             Invalidate();
         }
 
@@ -5917,7 +6673,7 @@ namespace mouseTOOLmrpt
             {
                 case SensMatch.Fail.Timeout: return "测量超时，请再滑动一次";
                 case SensMatch.Fail.TooFast: return "请放慢速度，滑满 10 厘米";
-                case SensMatch.Fail.InsufficientPackets: return "采样不足，请同时滑动两只鼠标";
+                case SensMatch.Fail.InsufficientPackets: return "采样不足，请滑动更长距离";
                 case SensMatch.Fail.Unsynchronized: return "两只鼠标不同步，请并排握稳";
                 case SensMatch.Fail.DirectionMismatch: return "请保持两只鼠标同向移动";
                 case SensMatch.Fail.PathShapeMismatch: return "轨迹不一致，请避免打滑或旋转";
@@ -5961,6 +6717,7 @@ namespace mouseTOOLmrpt
         readonly System.Windows.Forms.Timer promoteTimer = new System.Windows.Forms.Timer();   // 托盘图标常驻
         readonly MessageForm host = new MessageForm();   // 跨线程回调 + 系统消息
         List<DeviceInfo> devices = new List<DeviceInfo>();
+        readonly SettingFeedback settingFeedback = new SettingFeedback();
         PopupForm popup;
         TaskbarStrip strip;
         DateTime lastPopupClosed = DateTime.MinValue;
@@ -6003,7 +6760,7 @@ namespace mouseTOOLmrpt
         const int WM_DEVICECHANGE = 0x0219, WM_POWERBROADCAST = 0x0218;
         const int PBT_APMRESUMEAUTOMATIC = 0x0012, PBT_APMRESUMESUSPEND = 0x0007;
 
-        public TrayApp()
+        public TrayApp(bool showPanel)
         {
             host.ShowInTaskbar = false;
             host.FormBorderStyle = FormBorderStyle.None;
@@ -6046,7 +6803,11 @@ namespace mouseTOOLmrpt
             host.MessageHook = OnHostMessage;
 
             SetIcon(-1);
-            host.BeginInvoke(new Action(() => RefreshNow(RefreshReason.Tick)));
+            host.BeginInvoke(new Action(() =>
+            {
+                if (showPanel) TogglePopup(true);
+                else RefreshNow(RefreshReason.Tick);
+            }));
 
             // 让托盘图标常驻通知区域（Windows 11 的 NotifyIconSettings 标记 IsPromoted）
             promoteTimer.Interval = 3000;
@@ -6204,6 +6965,7 @@ namespace mouseTOOLmrpt
                         (d.Kind == "Scyrox" || d.Kind == "ATK"))
                     {
                         d.Slot = p.Slot;
+                        d.ScyroxNormalDpi = p.ScyroxNormalDpi;
                         d.DpiIndependent = p.DpiIndependent;
                     }
                 }
@@ -6226,6 +6988,11 @@ namespace mouseTOOLmrpt
         // 插拔和唤醒都等枚举稳定再更新，避免一连串系统事件触发多次刷新。
         void OnHostMessage(int msg, int wParam)
         {
+            if (msg == PanelLaunch.ShowMessage)
+            {
+                if (!exitRequested) TogglePopup(true);
+                return;
+            }
             if (msg == WM_DEVICECHANGE ||
                 (msg == WM_POWERBROADCAST && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)))
             {
@@ -6286,6 +7053,7 @@ namespace mouseTOOLmrpt
                 else if (devices.Count > 0) tip = "此型号暂不支持读取电量";
                 else tip = "未检测到鼠标";
             }
+            if (ReleaseCheck.IsPreview) tip = ReleaseCheck.PreviewTitle + "　" + tip;
             if (tip.Length > 62) tip = tip.Substring(0, 61) + "…";
             if (tray.Text != tip) tray.Text = tip;
 
@@ -6312,8 +7080,12 @@ namespace mouseTOOLmrpt
                 return;
             }
             busy = writing = true;
-            popup.Collapse();
-            popup.SetActivity("设置中");
+            settingFeedback.Begin(dev);
+            if (popup != null)
+            {
+                popup.SetActivity("设置中");
+                popup.SetFeedback(settingFeedback);
+            }
             bool ok = false;
             try
             {
@@ -6326,6 +7098,7 @@ namespace mouseTOOLmrpt
                     if (write == Reader.SetDpiMode && (dev.Kind == "ATK" || dev.Kind == "Scyrox"))
                     {
                         dev.Slot = 0;
+                        dev.ScyroxNormalDpi = 0;
                         dev.DpiIndependent = -1;
                     }
                     tray.ShowBalloonTip(3500, "mouseTOOLmrpt", dev.Name + " 设置未确认，请刷新核对。", ToolTipIcon.Warning);
@@ -6334,7 +7107,12 @@ namespace mouseTOOLmrpt
             }
             finally
             {
-                if (popup != null) popup.SetActivity("");
+                settingFeedback.Complete(dev, ok);
+                if (popup != null)
+                {
+                    popup.SetActivity("");
+                    popup.SetFeedback(settingFeedback);
+                }
                 FinishIo();
             }
         }
@@ -6364,7 +7142,7 @@ namespace mouseTOOLmrpt
                 });
                 if (import)
                 {
-                    Models.Invalidate(); DpiProfile.Invalidate(); Avatars.Invalidate();
+                    Models.Invalidate(); DpiProfile.Invalidate(); DpiGainProfile.Invalidate(); Avatars.Invalidate();
                     foreach (var d in devices) Models.Apply(d);
                     BatteryTrend.ReloadImported();
                     preferences = RefreshProfiles.Load();
@@ -6389,23 +7167,41 @@ namespace mouseTOOLmrpt
             }
         }
 
-        void TogglePopup()
+        void ShowDpiGainSettings()
         {
+            using (var window = new DpiGainForm()) window.ShowDialog();
+        }
+
+        void TogglePopup(bool showOnly = false)
+        {
+            if (showOnly)
+            {
+                // 测量和设置期间只唤回当前对话框，避免在它上方再弹出面板。
+                foreach (Form form in Application.OpenForms)
+                    if (form.Modal && form.Visible && form.Enabled) { form.Activate(); return; }
+            }
             if (settings != null) { settings.Activate(); return; }
-            if (popup != null && popup.Visible) { popup.Close(); return; }
-            if ((DateTime.Now - lastPopupClosed).TotalMilliseconds < 250) return;  // 避免刚关闭又弹回
+            if (popup != null && popup.Visible)
+            {
+                if (showOnly) popup.Activate();
+                else popup.Close();
+                return;
+            }
+            if (!showOnly && (DateTime.Now - lastPopupClosed).TotalMilliseconds < 250) return;
 
             // 头像只由面板使用。打开时读本地配置，即使所有设备都在冷却期也能更新。
             Avatars.Apply(devices);
             popup = new PopupForm();
             popup.SettingsAction = ShowSettings;
             popup.Devices = devices;
+            popup.SetFeedback(settingFeedback);
             popup.SetActivity(writing ? "设置中" : busy ? "读取中" : "");
             popup.RefreshAction = () => RefreshNow(RefreshReason.Manual);
             popup.ExitAction = () => ExitApp();
             popup.SetupAction = () => { popup.Close(); OpenSetup(); };
             popup.RatePickAction = (dev, hz) => ChangeSetting(dev, hz, Reader.SetRate, (d, v) => d.Rate = v);
             popup.DpiModePickAction = (dev, mode) => ChangeSetting(dev, mode, Reader.SetDpiMode, DpiModes.ApplyConfirmed);
+            popup.DpiGainAction = ShowDpiGainSettings;
             popup.SensorPickAction = (dev, mode) => ChangeSetting(dev, mode, Reader.SetSensorMode, (d, v) =>
             {
                 d.SensorMode = v;
@@ -6902,7 +7698,10 @@ namespace mouseTOOLmrpt
         {
             int mode = DpiModes.RatioMode(d);
             string axes = d.DpiY > 0 && d.DpiY != d.Dpi ? "x" + d.DpiY : "";
-            return d.Dpi + axes + unit + (mode == 0 ? "" : "(" + DpiModes.Label(mode) + "匹配)");
+            string label = DpiModes.Label(mode);
+            if (mode == DpiModes.SuperLowY)
+                label += " +" + DpiGainProfile.Percent.ToString("0.00", CultureInfo.InvariantCulture) + "%";
+            return d.Dpi + axes + unit + (mode == 0 ? "" : "(" + label + "匹配)");
         }
 
         [STAThread]
@@ -6966,16 +7765,28 @@ namespace mouseTOOLmrpt
                 return;
             }
 
+            bool showPanel = args.Length > 0 && args[0] == "--show";
             bool createdNew;
             using (var mutex = new Mutex(true, "MouseBatteryTray_SingleInstance", out createdNew))
             {
-                if (!createdNew) return;
+                if (!createdNew)
+                {
+                    if (args.Length > 0 && args[0] == "--startup") return;
+                    if (showPanel && PanelLaunch.TryShowExisting()) return;
+#if UI_PREVIEW || BETA_BUILD
+                    MessageBox.Show("已有 mouseTOOLmrpt 正在运行。\n请单击托盘图标打开面板。如需切换版本，请先从托盘退出旧版。",
+                        "mouseTOOLmrpt " + ReleaseCheck.PreviewTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+#else
+                    if (showPanel) MessageBox.Show("请单击托盘图标打开面板。如需切换版本，请先从托盘退出旧版。", "mouseTOOLmrpt");
+#endif
+                    return;
+                }
                 // 常驻工具让出调度优先级：全屏游戏满载时，本程序只在系统有空闲时运行
                 try { System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.BelowNormal; } catch { }
                 try { BatteryTrend.Preload(); } catch { }   // 窗口出现前读完历史，避免首次刷新时卡一下
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayApp());
+                Application.Run(new TrayApp(showPanel));
             }
         }
     }
